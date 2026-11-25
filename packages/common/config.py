@@ -82,6 +82,9 @@ class Settings(DatabaseSettings):
         default=None, validation_alias="LANGFUSE_SECRET_KEY"
     )
     langfuse_host: str = Field(default="http://localhost:3001", validation_alias="LANGFUSE_HOST")
+    langfuse_tracing_enabled: bool = Field(
+        default=False, validation_alias="LANGFUSE_TRACING_ENABLED"
+    )
 
     @field_validator("sandbox_network_mode")
     @classmethod
