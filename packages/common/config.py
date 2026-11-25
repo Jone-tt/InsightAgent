@@ -48,6 +48,14 @@ class Settings(DatabaseSettings):
     rerank_model: str = Field(min_length=1, validation_alias="RERANK_MODEL")
     rerank_base_url: str = Field(min_length=1, validation_alias="RERANK_BASE_URL")
     rerank_api_key: SecretStr = Field(validation_alias="RERANK_API_KEY")
+    rerank_path: str = Field(
+        default="rerank",
+        pattern=r"^[A-Za-z0-9/_-]+$",
+        validation_alias="RERANK_PATH",
+    )
+    llm_timeout_seconds: float = Field(default=60.0, gt=0, validation_alias="LLM_TIMEOUT_SECONDS")
+    llm_max_attempts: int = Field(default=4, ge=1, validation_alias="LLM_MAX_ATTEMPTS")
+    ingest_concurrency: int = Field(default=4, ge=1, validation_alias="INGEST_CONCURRENCY")
 
     workspace_root: Path = Field(default=Path("/tmp/agent_ws"), validation_alias="WORKSPACE_ROOT")
     sql_cost_limit: int = Field(default=1_000_000, ge=1, validation_alias="SQL_COST_LIMIT")

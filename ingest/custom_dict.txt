@@ -1,0 +1,31 @@
+调整后毛利率
+华东区
+环比
+SpecialOffer
+SalesOrderHeader
+SalesOrderDetail
+ProductCostHistory
+SalesTerritory
+财务口径
+管理调整口径
+活跃客户
+30 天口径
+90 天口径
+运费事件
+促销事件
+区域渠道事件
+运费率
+促销补贴
+净销售额
+销售成本
+区域渠道
+线上订单
+销售代表订单
+门店订单
+财务毛利率
+产品大类
+产品明细
+订单数量
+客户数量
+币种
+计量单位

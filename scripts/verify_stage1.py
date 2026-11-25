@@ -144,8 +144,8 @@ def verify_pdfs() -> None:
     ]
     total_pdfs = len(list(PDF_DIR.glob("*.pdf"))) + len(list(public_dir.glob("*.pdf")))
     assert len(artifacts) == 5
-    assert len(public_manifest) == 7
-    assert total_pdfs >= 12
+    assert len(public_manifest) == 6
+    assert total_pdfs >= 11
     for artifact in artifacts:
         path = PDF_DIR / artifact["file"]
         reader = PdfReader(path)

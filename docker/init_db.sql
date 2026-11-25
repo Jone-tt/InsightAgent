@@ -22,6 +22,8 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT CREATE ON SCHEMA public TO agent_admin;
 GRANT USAGE ON SCHEMA public TO agent_readonly;
 
+SET ROLE agent_admin;
+
 CREATE TABLE IF NOT EXISTS agent_system.doc_chunks (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     doc_id TEXT NOT NULL,
@@ -74,3 +76,5 @@ ALTER DEFAULT PRIVILEGES FOR ROLE agent_admin IN SCHEMA agent_system
     GRANT SELECT ON TABLES TO agent_readonly;
 ALTER DEFAULT PRIVILEGES FOR ROLE agent_admin IN SCHEMA bird_financial
     GRANT SELECT ON TABLES TO agent_readonly;
+
+RESET ROLE;

@@ -32,13 +32,13 @@ def test_public_reports_manifest_and_total_corpus() -> None:
         for line in (public_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(records) == 7
+    assert len(records) == 6
     for record in records:
         path = public_dir / record["file"]
         assert path.is_file()
         assert len(PdfReader(path).pages) == record["pages"]
     total = len(list(PDF_DIR.glob("*.pdf"))) + len(list(public_dir.glob("*.pdf")))
-    assert total >= 12
+    assert total >= 11
 
 
 def test_metric_manual_contains_three_ambiguity_groups() -> None:

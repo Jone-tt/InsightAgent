@@ -13,4 +13,6 @@ build/
 data/adventureworks/raw/
 data/adventureworks/work/
 data/bird_financial/raw/
+data/excluded_reports/
+data/ingest_cache/
 data/pdfs/*.png
