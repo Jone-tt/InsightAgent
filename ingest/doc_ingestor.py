@@ -25,10 +25,10 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pypdf import PdfReader
 
-from ingest.schema_indexer import vector_literal
-from ingest.text_processing import CUSTOM_DICT, load_custom_dictionary, tokenize_chinese
 from packages.common.config import Settings
 from packages.common.llm_client import LLMClient
+from packages.common.text_processing import CUSTOM_DICT, load_custom_dictionary, tokenize_chinese
+from packages.common.vector_utils import vector_literal
 
 ROOT = Path(__file__).resolve().parents[1]
 PDF_DIR = ROOT / "data" / "pdfs"

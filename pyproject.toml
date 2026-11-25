@@ -18,6 +18,8 @@ dependencies = [
     "httpx",
     "langfuse",
     "tenacity",
+    "pandas",
+    "pyarrow",
 ]
 
 [project.optional-dependencies]

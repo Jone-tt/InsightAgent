@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 
 from packages.common.config import Settings
 from packages.common.llm_client import LLMClient
+from packages.common.vector_utils import vector_literal
 
 CORE_SCHEMAS = ("sales", "production", "purchasing", "person")
 
@@ -294,10 +295,6 @@ DDL:
     if not summary:
         raise RuntimeError(f"empty summary for {table.qualified_name}")
     return summary
-
-
-def vector_literal(values: list[float]) -> str:
-    return "[" + ",".join(format(value, ".9g") for value in values) + "]"
 
 
 async def upsert_catalog_row(

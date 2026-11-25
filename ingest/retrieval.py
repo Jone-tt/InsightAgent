@@ -8,10 +8,10 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
-from ingest.schema_indexer import vector_literal
-from ingest.text_processing import load_custom_dictionary, tokenize_chinese
 from packages.common.config import Settings
 from packages.common.llm_client import LLMClient
+from packages.common.text_processing import load_custom_dictionary, tokenize_chinese
+from packages.common.vector_utils import vector_literal
 
 SQL_PATH = Path(__file__).with_name("hybrid_search.sql")
 
