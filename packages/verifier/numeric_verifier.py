@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from packages.verifier.models import MetricRecord, MismatchDetail, VerificationResult
+
+NUMBER = r"[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
+MULTIPLIER = r"(?:十亿|百万|亿|万|千|[KMBkmb])?"
+MEASURE = (
+    r"(?:%|个百分点|百分点|[pP][cC][tT]|[bB][pP]|人民币|美元|元|"
+    r"[Rr][Mm][Bb]|[Uu][Ss][Dd]|[Cc][Nn][Yy])?"
+)
+ANCHOR_TAG_RE = re.compile(r"\[(M\d+)\]")
+ANCHORED_NUMBER_RE = re.compile(
+    rf"(?P<number>{NUMBER})\s*(?P<mult>{MULTIPLIER})\s*(?P<measure>{MEASURE})\s*"
+    r"\[(?P<metric>M\d+)\]"
+)
+BARE_NUMBER_RE = re.compile(
+    rf"(?P<number>{NUMBER})\s*(?P<mult>{MULTIPLIER})\s*(?P<measure>{MEASURE})"
+)
+MULTIPLIERS = {
+    "": 1.0,
+    "千": 1e3,
+    "万": 1e4,
+    "亿": 1e8,
+    "百万": 1e6,
+    "十亿": 1e9,
+    "K": 1e3,
+    "k": 1e3,
+    "M": 1e6,
+    "m": 1e6,
+    "B": 1e9,
+    "b": 1e9,
+}
+PERCENT_MEASURES = {"%", "pct", "PCT", "Pct", "个百分点", "百分点"}
+BP_MEASURES = {"bp", "BP", "Bp"}
+NEGATIVE_WORDS = (
+    "下降",
+    "减少",
+    "下滑",
+    "收窄",
+    "亏损",
+    "降低",
+    "缩减",
+    "负增长",
+    "低于",
+    "减少约",
+)
+POSITIVE_WORDS = (
+    "上升",
+    "增长",
+    "扩大",
+    "提升",
+    "增加",
+    "高于",
+    "改善",
+    "正增长",
+)
+CHANGE_WORDS = NEGATIVE_WORDS + POSITIVE_WORDS + ("暴增", "激增")
+WHITELIST_PATTERNS = (
+    re.compile(r"(?:19|20)\d{2}\s*年"),
+    re.compile(r"Q[1-4]"),
+    re.compile(r"第\s*[一二三四1-4]\s*季度"),
+    re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"),
+    re.compile(r"\d{1,2}月\d{1,2}日"),
+    re.compile(r"第\s*\d+"),
+    re.compile(r"Top\s*\d+", re.IGNORECASE),
+    re.compile(r"步骤\s*\d+"),
+    re.compile(r"\[(?:Doc|SQL)#[^\]]+\]", re.IGNORECASE),
+    re.compile(r"(?:共\s*)?\d+\s*(?:个)?(?:维度|指标|字段|表|页|项|条|次|份)"),
+)
+
+
+@dataclass(frozen=True)
+class NumberClaim:
+    raw: str
+    numeric: float
+    decimals: int
+    multiplier: str
+    measure: str
+    start: int
+    end: int
+
+    @property
+    def scale(self) -> float:
+        return MULTIPLIERS[self.multiplier] * generic_measure_scale(self.measure)
+
+    @property
+    def epsilon(self) -> float:
+        return (0.5 * 10 ** (-self.decimals) + 1e-9) * self.scale
+
+
+@dataclass(frozen=True)
+class EvidenceNumber:
+    value: float
+    epsilon: float
+
+
+def generic_measure_scale(measure: str) -> float:
+    if measure in PERCENT_MEASURES:
+        return 1e-2
+    if measure in BP_MEASURES:
+        return 1e-4
+    return 1.0
+
+
+def parse_number(raw: str) -> float:
+    normalized = raw.replace(",", "").replace("−", "-")
+    return float(normalized)
+
+
+def displayed_decimals(raw: str) -> int:
+    cleaned = raw.replace(",", "").replace("−", "-").lstrip("+-")
+    return len(cleaned.split(".", 1)[1]) if "." in cleaned else 0
+
+
+def _claim_from_match(match: re.Match[str]) -> NumberClaim:
+    raw = match.group("number")
+    return NumberClaim(
+        raw=raw,
+        numeric=parse_number(raw),
+        decimals=displayed_decimals(raw),
+        multiplier=match.group("mult") or "",
+        measure=match.group("measure") or "",
+        start=match.start(),
+        end=match.end(),
+    )
+
+
+def _mask(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    characters = list(text)
+    for start, end in spans:
+        characters[start:end] = " " * (end - start)
+    return "".join(characters)
+
+
+def _whitelist_spans(text: str) -> list[tuple[int, int]]:
+    return [match.span() for pattern in WHITELIST_PATTERNS for match in pattern.finditer(text)]
+
+
+def _snippet(text: str, start: int, end: int, radius: int = 36) -> str:
+    return text[max(0, start - radius) : min(len(text), end + radius)].strip()
+
+
+def _display_value(value: float, unit: str) -> str:
+    if unit in {"ratio", "pct_point"}:
+        scaled = value * 100
+        rendered = f"{scaled:.4f}".rstrip("0").rstrip(".")
+        suffix = "%" if unit == "ratio" else " 个百分点"
+        return f"{rendered}{suffix}"
+    rendered = f"{value:,.4f}".rstrip("0").rstrip(".")
+    return rendered
+
+
+def _scale_for_truth(claim: NumberClaim, truth: MetricRecord) -> float | None:
+    if claim.measure in PERCENT_MEASURES | BP_MEASURES:
+        if truth.unit not in {"ratio", "pct_point"}:
+            return None
+        measure_scale = generic_measure_scale(claim.measure)
+    else:
+        measure_scale = 1.0
+    return MULTIPLIERS[claim.multiplier] * measure_scale
+
+
+def _polarity(claim: NumberClaim, draft: str) -> int:
+    window = draft[max(0, claim.start - 10) : claim.start]
+    explicit = claim.raw.replace("−", "-")
+    if explicit.startswith("-"):
+        return -1
+    if explicit.startswith("+"):
+        return 1
+    matches: list[tuple[int, int]] = []
+    for word in NEGATIVE_WORDS:
+        position = window.rfind(word)
+        if position >= 0:
+            matches.append((position, -1))
+    for word in POSITIVE_WORDS:
+        position = window.rfind(word)
+        if position >= 0:
+            matches.append((position, 1))
+    return max(matches)[1] if matches else 1
+
+
+def _truth_sign(value: float) -> int:
+    if value > 0:
+        return 1
+    if value < 0:
+        return -1
+    return 0
+
+
+def _evidence_numbers(doc_evidences: Sequence[str]) -> list[EvidenceNumber]:
+    numbers: list[EvidenceNumber] = []
+    for evidence in doc_evidences:
+        masked = _mask(evidence, _whitelist_spans(evidence))
+        for match in BARE_NUMBER_RE.finditer(masked):
+            claim = _claim_from_match(match)
+            numbers.append(EvidenceNumber(value=claim.numeric * claim.scale, epsilon=claim.epsilon))
+    return numbers
+
+
+class NumericVerifier:
+    def __init__(
+        self,
+        metrics_ledger: Sequence[MetricRecord | Mapping[str, Any]] | Mapping[str, MetricRecord],
+        doc_evidences: Sequence[str] | Mapping[str, str] | None = None,
+    ) -> None:
+        if isinstance(metrics_ledger, Mapping):
+            records = [
+                value if isinstance(value, MetricRecord) else MetricRecord.model_validate(value)
+                for value in metrics_ledger.values()
+            ]
+        else:
+            records = [
+                record if isinstance(record, MetricRecord) else MetricRecord.model_validate(record)
+                for record in metrics_ledger
+            ]
+        self.metrics: dict[str, MetricRecord] = {}
+        for record in records:
+            if record.id in self.metrics:
+                raise ValueError(f"duplicate metric id: {record.id}")
+            self.metrics[record.id] = record
+        if isinstance(doc_evidences, Mapping):
+            evidence_texts = [str(value) for value in doc_evidences.values()]
+        else:
+            evidence_texts = [str(value) for value in (doc_evidences or [])]
+        self.doc_evidences = evidence_texts
+        self.evidence_numbers = _evidence_numbers(evidence_texts)
+
+    def _unknown_metric(
+        self, metric_id: str, draft: str, span: tuple[int, int], claim: NumberClaim | None
+    ) -> MismatchDetail:
+        return MismatchDetail(
+            metric_id=metric_id,
+            claim_snippet=_snippet(draft, *span),
+            error_type="UNKNOWN_METRIC_ID",
+            claimed_value=claim.numeric if claim else None,
+            ground_truth=None,
+            expected_display="metric id must exist in metrics ledger",
+            suggestion="Remove the anchor or record the metric before verification.",
+        )
+
+    def _check_anchor(
+        self,
+        draft: str,
+        metric_id: str,
+        claim: NumberClaim,
+    ) -> MismatchDetail | None:
+        truth = self.metrics.get(metric_id)
+        if truth is None:
+            return self._unknown_metric(metric_id, draft, (claim.start, claim.end), claim)
+        scale = _scale_for_truth(claim, truth)
+        claimed_normalized = claim.numeric * scale if scale is not None else claim.numeric
+        epsilon = (0.5 * 10 ** (-claim.decimals) + 1e-9) * (scale or 1.0)
+        value_ok = scale is not None and abs(abs(claimed_normalized) - abs(truth.value)) <= epsilon
+        polarity_mismatch = False
+        if truth.value != 0:
+            claimed_polarity = _polarity(claim, draft)
+            polarity_mismatch = claimed_polarity != 0 and claimed_polarity != _truth_sign(
+                truth.value
+            )
+        if value_ok and not polarity_mismatch:
+            return None
+        if not value_ok and polarity_mismatch:
+            error_type = "POLARITY_AND_VALUE_MISMATCH"
+        elif polarity_mismatch:
+            error_type = "POLARITY_MISMATCH"
+        else:
+            error_type = "VALUE_MISMATCH"
+        suggestion = (
+            "Align the displayed value, unit and polarity with the metric ledger."
+            if error_type != "POLARITY_MISMATCH"
+            else "Use a direction word consistent with the metric sign."
+        )
+        return MismatchDetail(
+            metric_id=metric_id,
+            claim_snippet=_snippet(draft, claim.start, claim.end),
+            error_type=error_type,
+            claimed_value=claimed_normalized,
+            ground_truth=truth.value,
+            expected_display=_display_value(truth.value, truth.unit),
+            suggestion=suggestion,
+        )
+
+    def _bare_number_grounded(self, claim: NumberClaim) -> bool:
+        for truth in self.metrics.values():
+            scale = _scale_for_truth(claim, truth)
+            if scale is None:
+                continue
+            normalized = claim.numeric * scale
+            epsilon = (0.5 * 10 ** (-claim.decimals) + 1e-9) * scale
+            if abs(abs(normalized) - abs(truth.value)) <= epsilon + 1e-9:
+                return True
+        generic_value = claim.numeric * claim.scale
+        for evidence in self.evidence_numbers:
+            if (
+                abs(abs(generic_value) - abs(evidence.value))
+                <= max(claim.epsilon, evidence.epsilon) + 1e-9
+            ):
+                return True
+        return False
+
+    def _audit_bare_numbers(self, draft: str, masked: str) -> list[MismatchDetail]:
+        mismatches: list[MismatchDetail] = []
+        for match in BARE_NUMBER_RE.finditer(masked):
+            claim = _claim_from_match(match)
+            before = masked[max(0, claim.start - 8) : claim.start]
+            has_unit = bool(claim.multiplier or claim.measure)
+            has_change_word = any(word in before for word in CHANGE_WORDS)
+            if not has_unit and not has_change_word:
+                continue
+            if self._bare_number_grounded(claim):
+                continue
+            mismatches.append(
+                MismatchDetail(
+                    metric_id=None,
+                    claim_snippet=_snippet(draft, claim.start, claim.end),
+                    error_type="UNGROUNDED_NUMBER",
+                    claimed_value=claim.numeric,
+                    ground_truth=None,
+                    expected_display="number must match a ledger metric or document evidence",
+                    suggestion="Add a metric anchor or cite evidence containing this number.",
+                )
+            )
+        return mismatches
+
+    def verify(self, draft: str) -> VerificationResult:
+        if not isinstance(draft, str):
+            raise TypeError("draft must be a string")
+        mismatches: list[MismatchDetail] = []
+        anchored_spans: list[tuple[int, int]] = []
+        covered_tags: list[tuple[int, int]] = []
+        for match in ANCHORED_NUMBER_RE.finditer(draft):
+            claim = _claim_from_match(match)
+            metric_id = match.group("metric")
+            anchored_spans.append(match.span())
+            covered_tags.append((match.end() - len(metric_id) - 2, match.end()))
+            mismatch = self._check_anchor(draft, metric_id, claim)
+            if mismatch is not None:
+                mismatches.append(mismatch)
+
+        anchor_tags = list(ANCHOR_TAG_RE.finditer(draft))
+        for tag in anchor_tags:
+            if any(start <= tag.start() and tag.end() <= end for start, end in covered_tags):
+                continue
+            metric_id = tag.group(1)
+            if metric_id not in self.metrics:
+                mismatches.append(self._unknown_metric(metric_id, draft, tag.span(), None))
+
+        mask_spans = anchored_spans + [tag.span() for tag in anchor_tags] + _whitelist_spans(draft)
+        masked = _mask(draft, mask_spans)
+        mismatches.extend(self._audit_bare_numbers(draft, masked))
+        mismatches.sort(
+            key=lambda item: (item.claim_snippet, item.error_type, item.metric_id or "")
+        )
+        return VerificationResult(
+            passed=not mismatches,
+            checked_anchors=len(anchor_tags),
+            mismatches=mismatches,
+        )
+
+
+def verify_numeric_claims(
+    draft: str,
+    metrics_ledger: Sequence[MetricRecord | Mapping[str, Any]] | Mapping[str, MetricRecord],
+    doc_evidences: Sequence[str] | Mapping[str, str] | None = None,
+) -> VerificationResult:
+    return NumericVerifier(metrics_ledger, doc_evidences).verify(draft)
