@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -81,12 +82,20 @@ def build_agent_graph(
     return builder.compile(checkpointer=checkpointer, name=name)
 
 
+_checkpoint_setup_lock = asyncio.Lock()
+_checkpoint_initialized = False
+
+
 @asynccontextmanager
 async def postgres_checkpointer() -> AsyncIterator[AsyncPostgresSaver]:
+    global _checkpoint_initialized
     settings = Settings()
     dsn = settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
     async with AsyncPostgresSaver.from_conn_string(dsn) as saver:
-        await saver.setup()
+        async with _checkpoint_setup_lock:
+            if not _checkpoint_initialized:
+                await saver.setup()
+                _checkpoint_initialized = True
         yield saver
 
 

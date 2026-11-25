@@ -251,7 +251,7 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
                     artifact = executed["artifact"]
                     return _completed(
                         task_id,
-                        {"ok": True, "artifact": artifact, "attempts": attempt + 1},
+                        {"ok": True, "artifact": artifact, "sql": sql, "attempts": attempt + 1},
                         linked_schema=schema_tables,
                         artifact_refs=[{"task_id": task_id, **artifact}],
                         calc_results_json=[

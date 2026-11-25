@@ -58,6 +58,12 @@ class Settings(DatabaseSettings):
     ingest_concurrency: int = Field(default=4, ge=1, validation_alias="INGEST_CONCURRENCY")
 
     workspace_root: Path = Field(default=Path("/tmp/agent_ws"), validation_alias="WORKSPACE_ROOT")
+    workspace_ttl_seconds: int = Field(
+        default=7200, ge=60, validation_alias="WORKSPACE_TTL_SECONDS"
+    )
+    workspace_cleanup_interval_seconds: int = Field(
+        default=300, ge=10, validation_alias="WORKSPACE_CLEANUP_INTERVAL_SECONDS"
+    )
     sql_cost_limit: int = Field(default=1_000_000, ge=1, validation_alias="SQL_COST_LIMIT")
     sql_max_result_rows: int = Field(default=20, ge=1, validation_alias="SQL_MAX_RESULT_ROWS")
 

@@ -1,0 +1,75 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: #14283d;
+  background: #f3f6fa;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+button,
+textarea,
+input {
+  font: inherit;
+}
+
+.report-markdown {
+  @apply text-[15px] leading-7 text-slate-700;
+}
+
+.report-markdown h1,
+.report-markdown h2,
+.report-markdown h3 {
+  @apply mb-3 mt-6 font-semibold text-ink;
+}
+
+.report-markdown h1 {
+  @apply text-2xl;
+}
+
+.report-markdown h2 {
+  @apply border-l-4 border-teal-600 pl-3 text-xl;
+}
+
+.report-markdown h3 {
+  @apply text-lg;
+}
+
+.report-markdown p {
+  @apply my-3;
+}
+
+.report-markdown ul,
+.report-markdown ol {
+  @apply my-3 list-disc pl-6;
+}
+
+.report-markdown table {
+  @apply my-4 w-full border-collapse text-sm;
+}
+
+.report-markdown th {
+  @apply bg-slate-100 font-semibold;
+}
+
+.report-markdown th,
+.report-markdown td {
+  @apply border border-slate-200 px-3 py-2 text-left;
+}
+
+.report-markdown blockquote {
+  @apply my-4 border-l-4 border-amber-400 bg-amber-50 px-4 py-2 text-amber-900;
+}
+
+.citation-link {
+  @apply inline-flex items-center rounded-md bg-teal-50 px-1.5 py-0.5 font-mono text-xs font-semibold text-teal-700 transition hover:bg-teal-100;
+}
