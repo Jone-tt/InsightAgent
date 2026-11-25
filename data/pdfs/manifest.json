@@ -1,0 +1,50 @@
+{
+  "generated_at": "2026-11-25T08:57:05.785325+00:00",
+  "source": "AdventureWorks 2014 OLTP PostgreSQL",
+  "snapshot": {
+    "min_order_date": "2022-05-30T00:00:00",
+    "max_order_date": "2025-06-29T00:00:00",
+    "order_count": 31465
+  },
+  "artifacts": [
+    {
+      "file": "集团经营指标口径手册.pdf",
+      "pages": 5,
+      "source_orders": 31465,
+      "sha256": "3102a7517493154f76208591738fb9a2d8aae1ff7c8f89296bcbc9b4faed80d4",
+      "bytes": 110270
+    },
+    {
+      "file": "区域经营复盘与异常事件纪要_2025Q2.pdf",
+      "pages": 4,
+      "quarter": "2025-04-01",
+      "orders": 5402,
+      "sha256": "8f88d966be82df4600e866b34a12fe3f9a0b21f1b379ea1ca5672c7e282451b3",
+      "bytes": 88203
+    },
+    {
+      "file": "区域经营复盘与异常事件纪要_2025Q1.pdf",
+      "pages": 4,
+      "quarter": "2025-01-01",
+      "orders": 6297,
+      "sha256": "ec6e0d05f1fe0e0aa78d7b7a371d4c5aa9b64c07eac2b82a8cf35befcbf22e7c",
+      "bytes": 88360
+    },
+    {
+      "file": "区域经营复盘与异常事件纪要_2024Q4.pdf",
+      "pages": 4,
+      "quarter": "2024-10-01",
+      "orders": 6124,
+      "sha256": "80df335b44f2ee7e9f3e35ff3662541de27187eadea58efa7e08ee8ddbb4848a",
+      "bytes": 88325
+    },
+    {
+      "file": "区域经营复盘与异常事件纪要_2024Q3.pdf",
+      "pages": 4,
+      "quarter": "2024-07-01",
+      "orders": 5336,
+      "sha256": "7f1d368aca2c8d789a1f43c450b350e43774be0fb744501ddd9ca77f738159af",
+      "bytes": 88520
+    }
+  ]
+}
