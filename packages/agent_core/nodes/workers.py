@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -9,7 +10,7 @@ import pyarrow.parquet as pq
 from langgraph.errors import GraphInterrupt
 
 from packages.agent_core.nodes.hitl_gates import high_cost_sql_gate, manual_recovery_gate
-from packages.agent_core.nodes.planner import infer_corpus_scope
+from packages.agent_core.nodes.planner import infer_corpus_scope, infer_fiscal_period
 from packages.agent_core.runtime import NodeServices, parse_json_object
 from packages.agent_core.state import WorkerInput
 from packages.mcp_servers.sql_safety import normalize_error_fingerprint
@@ -35,17 +36,21 @@ def _completed(task_id: str, result: dict[str, Any], **extra: Any) -> dict[str, 
 
 
 def _skipped(task_id: str, reason: str, **extra: Any) -> dict[str, Any]:
+    result = {"ok": False, "skipped": True, "reason": reason}
+    result.update(extra.pop("task_result", {}))
     return {
         "task_status": {task_id: "skipped"},
-        "task_results": {task_id: {"ok": False, "skipped": True, "reason": reason}},
+        "task_results": {task_id: result},
         **extra,
     }
 
 
 def _failed(task_id: str, error: str, **extra: Any) -> dict[str, Any]:
+    result = {"ok": False, "error": error}
+    result.update(extra.pop("task_result", {}))
     return {
         "task_status": {task_id: "failed"},
-        "task_results": {task_id: {"ok": False, "error": error}},
+        "task_results": {task_id: result},
         **extra,
     }
 
@@ -87,10 +92,22 @@ Original query: {query}
         return query + " 定义 口径 原文"
 
 
+def _infer_definition_date_field(text: str, user_query: str = "") -> str | None:
+    normalized = text.lower()
+    if "shipdate" in normalized or "发货日期" in normalized or "发货日" in normalized:
+        return "shipdate"
+    if "orderdate" in normalized or "订单日期" in normalized or "订单日" in normalized:
+        return "orderdate"
+    if infer_fiscal_period(user_query):
+        return "orderdate"
+    return None
+
+
 async def _extract_metric_definitions(
     services: NodeServices,
     task_id: str,
     results: list[dict[str, Any]],
+    user_query: str = "",
 ) -> list[dict[str, Any]]:
     if not results:
         return []
@@ -100,7 +117,10 @@ async def _extract_metric_definitions(
     )
     prompt = f"""Extract explicit business metric definitions from the evidence.
 Return JSON only with definitions containing metric, definition, entity, period,
-unit (raw|ratio|pct_point|currency), source_doc_id, and source_page.
+unit (raw|ratio|pct_point|currency), source_doc_id, source_page, and date_field.
+date_field must be the exact database column used for time filtering, such as orderdate or
+shipdate. Use null when the evidence does not state a date field. For AdventureWorks quarterly
+metrics, use orderdate unless the evidence explicitly states shipdate.
 Do not invent definitions.
 
 Evidence:
@@ -112,10 +132,15 @@ Evidence:
         for index, item in enumerate(payload.get("definitions", [])):
             if not isinstance(item, dict) or not item.get("metric") or not item.get("definition"):
                 continue
+            definition_text = f"{item.get('metric', '')} {item.get('definition', '')} {context}"
+            date_field = item.get("date_field") or _infer_definition_date_field(
+                definition_text, user_query
+            )
             definitions.append(
                 {
                     "id": f"{task_id}_D{index + 1}",
                     **item,
+                    "date_field": date_field,
                 }
             )
         return definitions
@@ -127,7 +152,11 @@ async def perform_doc_task(services: NodeServices, params: WorkerInput) -> dict[
     task = params["task"]
     task_id = task["id"]
     query = task["description"]
-    scope = infer_corpus_scope(f"{params.get('user_query', '')} {query}")
+    scope = task.get("corpus_scope") or infer_corpus_scope(
+        f"{params.get('user_query', '')} {query}"
+    )
+    doc_type = task.get("doc_type")
+    fiscal_period = task.get("fiscal_period")
     threshold = max(0.5, services.ablation.crag_threshold)
     scoring_query = f"{params.get('user_query', '')} {query}".strip()
     retries = int((params.get("retry_counts") or {}).get(task_id, 0))
@@ -136,11 +165,21 @@ async def perform_doc_task(services: NodeServices, params: WorkerInput) -> dict[
         qualified: list[dict[str, Any]] = []
         qualified_scores: list[float] = []
         for attempt in range(retries, 3):
-            results = await services.mcp.call_tool(
-                "search_docs",
-                {"query": query, "top_k": 5, "corpus_scope": scope},
-            )
+            search_args: dict[str, Any] = {
+                "query": query,
+                "top_k": 5,
+                "corpus_scope": scope,
+            }
+            if doc_type:
+                search_args["doc_type"] = doc_type
+            if fiscal_period:
+                search_args["fiscal_period"] = fiscal_period
+            results = await services.mcp.call_tool("search_docs", search_args)
             hits = list(results.get("results") or [])
+            if not hits and doc_type:
+                fallback_args = {key: value for key, value in search_args.items() if key != "doc_type"}
+                results = await services.mcp.call_tool("search_docs", fallback_args)
+                hits = list(results.get("results") or [])
             scores = await _crag_scores(services, scoring_query, hits)
             qualified = [
                 hit for hit, score in zip(hits, scores, strict=True) if score >= threshold
@@ -192,12 +231,16 @@ async def perform_doc_task(services: NodeServices, params: WorkerInput) -> dict[
             }
             for hit, crag_score in zip(qualified, qualified_scores, strict=True)
         ]
-        definitions = await _extract_metric_definitions(services, task_id, qualified)
+        definitions = await _extract_metric_definitions(
+            services, task_id, qualified, params.get("user_query", "")
+        )
         result = {
             "ok": True,
             "query": query,
             "documents": len(evidences),
             "corpus_scope": scope,
+            "doc_type": doc_type,
+            "fiscal_period": fiscal_period,
             "crag_score": sum(qualified_scores) / len(qualified_scores),
             "doc_grounding_status": "FOUND",
         }
@@ -236,6 +279,27 @@ async def _generate_sql(
     prompt = f"""Generate one PostgreSQL read-only SELECT statement for the task.
 Return JSON only: {{"sql":"SELECT ..."}}.
 Use only tables and columns present in the schema. Do not use INSERT/UPDATE/DELETE/DDL.
+Before writing SQL, internally list every dimension and metric explicitly required by the task.
+The final SELECT must contain every required output column exactly once.
+Aggregation pushdown is mandatory for totals, averages, shares, rankings, and grouped analysis:
+use GROUP BY with SUM/AVG/COUNT in SQL. Do not return unaggregated raw detail rows unless the
+task explicitly requires Python-only analysis such as quantiles or regression.
+For strict Top N results, use ROW_NUMBER() or ORDER BY ... LIMIT N. Use RANK() only when the
+task explicitly requires tied ranks to be retained.
+For promotion or discount analysis, include both net sales and discount amount when the schema
+provides them and the task refers to promotions or discounts.
+When comparing an entity with its group average, first aggregate to entity-level rows, then
+compute AVG() OVER (PARTITION BY group) on those entity-level rows. Never compare an entity
+with a group total or with an average computed over raw fact rows.
+For AdventureWorks net sales, derive the amount from UnitPrice, UnitPriceDiscount and OrderQty
+unless the task explicitly names LineTotal.
+Date-field rule: when metric definitions specify date_field, use that exact column for every
+date filter. Never substitute shipdate for orderdate. If no date_field is present and the task
+is an internal AdventureWorks quarterly metric, use sales.salesorderheader.orderdate.
+Grouping rule: add GROUP BY only when the user question explicitly asks for a breakdown by
+region, quarter, category, or another dimension. Otherwise return one aggregated total row.
+Metric definitions:
+{json.dumps(params.get("metric_definitions") or [], ensure_ascii=False)}
 Task: {params["task"]["description"]}
 User question: {params.get("user_query", "")}
 Schema:
@@ -287,7 +351,10 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
                     )
                     if decision.get("action") == "cancel":
                         return _skipped(
-                            task_id, "user cancelled high-cost SQL", linked_schema=schema_tables
+                            task_id,
+                            "user cancelled high-cost SQL",
+                            linked_schema=schema_tables,
+                            task_result={"sql": sql},
                         )
                     if decision.get("action") == "rewrite":
                         sql = str(decision.get("sql") or sql)
@@ -323,6 +390,10 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
             except Exception as exc:
                 last_error = str(exc)
                 fingerprint = normalize_error_fingerprint(last_error)
+                if "no rows" in last_error.lower():
+                    fingerprint = (
+                        f"{fingerprint}:{hashlib.sha256(sql.encode('utf-8')).hexdigest()[:12]}"
+                    )
                 repeated = fingerprint in history
                 history.append(fingerprint)
                 if repeated or attempt >= 3:
@@ -342,6 +413,7 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
                             linked_schema=schema_tables,
                             error_fingerprints={task_id: history},
                             retry_counts={task_id: retries},
+                            task_result={"sql": sql},
                         )
                     if decision.get("action") == "modify_sql" and decision.get("sql"):
                         sql = str(decision["sql"])
@@ -354,13 +426,23 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
                         linked_schema=schema_tables,
                         error_fingerprints={task_id: history},
                         retry_counts={task_id: retries},
+                        task_result={"sql": sql},
                     )
                 retries += 1
+                correction = (
+                    f"Previous SQL failed with {fingerprint}: {last_error}. Correct it."
+                )
+                if "no rows" in last_error.lower():
+                    correction += (
+                        " The query returned zero rows. Re-check join predicates, date filters,"
+                        " and aggregation grain. For group-average comparisons, compute the"
+                        " average over entity-level aggregated rows, not group totals."
+                    )
                 sql = await _generate_sql(
                     services,
                     params,
                     schema_tables,
-                    f"Previous SQL failed with {fingerprint}: {last_error}. Correct it.",
+                    correction,
                 )
         return _failed(
             task_id,
@@ -368,6 +450,7 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
             linked_schema=schema_tables,
             error_fingerprints={task_id: history},
             retry_counts={task_id: retries},
+            task_result={"sql": sql} if sql else {},
         )
     except GraphInterrupt:
         raise
@@ -378,6 +461,7 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
             linked_schema=schema_tables,
             error_fingerprints={task_id: history},
             retry_counts={task_id: retries},
+            task_result={"sql": sql} if sql else {},
         )
     finally:
         await _hook_end(services, task, True)
@@ -557,6 +641,7 @@ def make_doc_direct_node(services: NodeServices):
             "description": state["user_query"],
             "tool_type": "doc",
             "deps": [],
+            "corpus_scope": state.get("corpus_scope", "internal"),
         }
         return await perform_doc_task(services, worker_input_from_state(state, task))
 

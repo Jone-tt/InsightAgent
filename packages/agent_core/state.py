@@ -27,6 +27,8 @@ class SubTask(BaseModel):
     tool_type: ToolType
     deps: list[str] = Field(default_factory=list)
     corpus_scope: CorpusScope = "internal"
+    doc_type: str | None = Field(default=None, max_length=64)
+    fiscal_period: str | None = Field(default=None, max_length=32)
 
 
 class AmbiguousTerm(BaseModel):
@@ -213,6 +215,7 @@ class AgentState(TypedDict, total=False):
     user_query: str
     route_type: RouteType
     route_reason: str
+    corpus_scope: CorpusScope
     plan: list[dict[str, Any]]
     plan_repaired: bool
     ambiguous_terms: list[dict[str, Any]]
@@ -265,6 +268,7 @@ def initial_agent_state(
         user_query=user_query,
         route_type="hybrid_analysis",
         route_reason="",
+        corpus_scope="internal",
         plan=[],
         plan_repaired=False,
         ambiguous_terms=[],

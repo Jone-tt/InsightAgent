@@ -5,9 +5,11 @@ import pytest
 
 from eval.judges import (
     _canonical_rows,
+    _facts_match,
     _requires_ordered_comparison,
     _result_sets_match,
 )
+from eval.dataset.schema import GoldenCase
 
 
 def _rows(*values: object) -> list[list[object]]:
@@ -87,3 +89,32 @@ def test_limit_order_query_uses_ordered_comparison() -> None:
     predicted = _canonical_rows([{"value": 2}, {"value": 1}])
     assert _result_sets_match(truth, predicted, ordered=False) is True
     assert _result_sets_match(truth, predicted, ordered=True) is False
+
+
+def test_sql_exact_facts_ignore_topn_description_and_row_count() -> None:
+    case = GoldenCase(
+        case_id="SQL030",
+        category="sql_only",
+        query="统计促销活动净销售额与折扣金额 Top 5",
+        expected_route="sql_only",
+        ground_truth_metrics={
+            "specialofferid": 1,
+            "description": "No Discount",
+            "net_sales": 102372622.2604,
+            "discount_amount": 0.0,
+            "row_count": 5,
+        },
+    )
+    report = "促销活动 1 的净销售额为 102,372,622.2604，折扣金额为 0。"
+    assert _facts_match(case, report, sql_ex=True) is True
+
+
+def test_facts_match_normalizes_thousands_and_million_unit() -> None:
+    case = GoldenCase(
+        case_id="DOC020",
+        category="doc_only",
+        query="苹果总净销售额",
+        expected_route="rag_only",
+        ground_truth_metrics={"net_sales": 391035},
+    )
+    assert _facts_match(case, "总净销售额为 391,035 百万美元。") is True

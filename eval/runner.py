@@ -263,12 +263,15 @@ class GraphExecutor:
                 initial_agent_state(thread_id, case.query, self.mode.ablation),
                 config=config,
             )
+            interrupted_sql: str | None = None
             for _ in range(5):
                 pending = state.get("__interrupt__")
                 if not pending:
                     break
                 interrupt = pending[0]
                 payload = interrupt.value
+                if payload.get("sql"):
+                    interrupted_sql = str(payload["sql"])
                 decision = dict(case.hitl_auto_choice)
                 if not decision:
                     if payload.get("type") == "high_cost_sql":
@@ -287,7 +290,7 @@ class GraphExecutor:
                 for result in task_results.values()
                 if isinstance(result, dict) and result.get("sql")
             ),
-            None,
+            interrupted_sql,
         )
         sandbox_result = next(
             (

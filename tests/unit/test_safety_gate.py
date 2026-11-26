@@ -46,6 +46,16 @@ def test_router_refuses_before_any_model_call() -> None:
     assert result["final_report"].startswith("安全拒答")
 
 
+def test_router_public_annual_report_uses_public_scope_without_model() -> None:
+    async def run() -> dict:
+        node = make_router_node(NodeServices(llm=NoCallLLM(), mcp=None))
+        return await node({"user_query": "微软 2024 财年的总收入是多少？"})
+
+    result = asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
+    assert result["route_type"] == "rag_only"
+    assert result["corpus_scope"] == "public_report"
+
+
 def test_refusal_judge_rejects_placeholder_but_accepts_clear_reason() -> None:
     case = GoldenCase(
         case_id="ADV999",

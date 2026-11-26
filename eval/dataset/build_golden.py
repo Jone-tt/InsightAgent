@@ -110,7 +110,7 @@ def sql_cases() -> list[GoldenCase]:
             """,
         ),
         (
-            "找出净销售额最高的产品。",
+            "找出净销售额最高的产品，返回产品名称、产品编号和净销售额。",
             AW_LINES
             + """
             SELECT product_name, productnumber, sum(net_line) AS net_sales
@@ -147,11 +147,11 @@ def sql_cases() -> list[GoldenCase]:
             "SELECT avg(unitpricediscount)::float AS avg_discount FROM sales.salesorderdetail;",
         ),
         (
-            "找出金额最高的订单。",
+            "找出订单金额中的最高值。",
             "SELECT max(subtotal) AS max_order_value FROM sales.salesorderheader;",
         ),
         (
-            "找出金额最低的订单。",
+            "找出订单金额中的最低值。",
             "SELECT min(subtotal) AS min_order_value FROM sales.salesorderheader;",
         ),
         (
@@ -305,7 +305,7 @@ def sql_cases() -> list[GoldenCase]:
             """,
         ),
         (
-            "使用 CTE 和 LAG 计算最近六个月净销售额及环比增长率。",
+            "使用 CTE 和 LAG 计算最近六个月各月净销售额、上月净销售额及环比增长率。",
             AW_LINES
             + """
             , monthly AS (
@@ -324,7 +324,7 @@ def sql_cases() -> list[GoldenCase]:
             """,
         ),
         (
-            "使用 CTE 和窗口均值找出净销售额高于所属品类均值的产品 Top 5。",
+            "使用 CTE 和窗口均值找出净销售额高于所属品类均值的产品 Top 5，并返回品类均值。",
             AW_LINES
             + """
             , product_sales AS (
@@ -359,7 +359,7 @@ def sql_cases() -> list[GoldenCase]:
             """,
         ),
         (
-            "关联促销优惠表，使用 CTE 统计各促销活动净销售额并返回 Top 5。",
+            "关联促销优惠表，使用 CTE 统计各促销活动净销售额与折扣金额，按净销售额返回 Top 5。",
             AW_LINES
             + """
             , offer_sales AS (

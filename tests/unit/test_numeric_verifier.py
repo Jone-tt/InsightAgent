@@ -193,6 +193,23 @@ def test_bare_number_with_different_unit_in_evidence_passes() -> None:
     assert result.passed is True
 
 
+def test_financial_table_scale_variant_grounds_million_display() -> None:
+    result = verify(
+        "苹果 2024 财年总净销售额为 391,035 百万美元。",
+        ["| Total net sales | $ 391,035 |"],
+    )
+    assert result.passed is True
+
+
+@pytest.mark.parametrize("value", [3.10, 13.21, 7.36])
+def test_pp_evidence_matches_percentage_point_display(value: float) -> None:
+    result = verify(
+        f"指标提高了 {value:.2f} 个百分点。",
+        [f"| 指标 | 环比 | +{value:.2f}pp |"],
+    )
+    assert result.passed is True
+
+
 def test_unknown_anchor_with_number_is_rejected() -> None:
     result = verify("某项指标为 12.5 [M99]")
     assert result.passed is False
@@ -206,6 +223,34 @@ def test_unknown_anchor_without_number_is_rejected() -> None:
     assert result.passed is False
     assert result.checked_anchors == 1
     assert result.mismatches[0].error_type == "UNKNOWN_METRIC_ID"
+
+
+@pytest.mark.parametrize("anchor", ["[M_id]", "[Mfoo]", "[M-1]"])
+def test_malformed_metric_anchor_is_rejected(anchor: str) -> None:
+    result = verify(f"微软 {anchor} 2024 财年总收入")
+    assert result.passed is False
+    assert result.mismatches[0].error_type == "UNKNOWN_METRIC_ID"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "微软 FY2024 总收入",
+        "微软 2024 财年总收入",
+        "2024Q3 运费",
+        "2024 年第三季度运费",
+        "报告日期 2024-09-30",
+    ],
+)
+def test_year_tokens_are_not_business_numbers(text: str) -> None:
+    assert verify(text).passed is True
+
+
+@pytest.mark.parametrize("text", ["销售额为 2024元", "收入为 2024万美元"])
+def test_year_like_number_with_business_unit_is_still_audited(text: str) -> None:
+    result = verify(text)
+    assert result.passed is False
+    assert result.mismatches[0].error_type == "UNGROUNDED_NUMBER"
 
 
 def test_known_anchor_without_number_is_not_false_positive() -> None:

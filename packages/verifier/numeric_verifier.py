@@ -10,10 +10,19 @@ from packages.verifier.models import MetricRecord, MismatchDetail, VerificationR
 NUMBER = r"[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
 MULTIPLIER = r"(?:十亿|百万|亿|万|千|[KMBkmb])?"
 MEASURE = (
-    r"(?:%|个百分点|百分点|[pP][cC][tT]|[bB][pP]|人民币|美元|元|"
+    r"(?:%|个百分点|百分点|[pP][cC][tT]|[pP][pP]|[bB][pP]|人民币|美元|元|"
     r"[Rr][Mm][Bb]|[Uu][Ss][Dd]|[Cc][Nn][Yy])?"
 )
 ANCHOR_TAG_RE = re.compile(r"\[(M\d+)\]")
+MALFORMED_METRIC_ANCHOR_RE = re.compile(r"\[M(?!\d+\])[^\]]*\]")
+YEAR_TOKEN_RE = re.compile(r"(?<!\d)(199\d|20\d{2}|203[0-5])(?!\d)")
+YEAR_CONTEXT_BEFORE_RE = re.compile(
+    r"(?:FY|财年|年度|Q[1-4]|季度|年|[-/])\s*$", re.IGNORECASE
+)
+YEAR_CONTEXT_AFTER_RE = re.compile(r"^\s*(?:年|财年|年度|Q[1-4]|季度|[-/])", re.IGNORECASE)
+YEAR_MEASURE_AFTER_RE = re.compile(
+    r"^\s*(?:十亿|百万|亿|万|千|美元|人民币|元|%|单|件|人)", re.IGNORECASE
+)
 DOC_CITATION_RE = re.compile(r"\[Doc#([A-Za-z0-9_-]+)-P(\d+)\]")
 INTERNAL_DOC_MARKERS = ("口径手册", "区域经营复盘", "集团经营指标", "异常事件纪要")
 ANCHORED_NUMBER_RE = re.compile(
@@ -37,7 +46,7 @@ MULTIPLIERS = {
     "B": 1e9,
     "b": 1e9,
 }
-PERCENT_MEASURES = {"%", "pct", "PCT", "Pct", "个百分点", "百分点"}
+PERCENT_MEASURES = {"%", "pct", "PCT", "Pct", "pp", "PP", "Pp", "个百分点", "百分点"}
 BP_MEASURES = {"bp", "BP", "Bp"}
 NEGATIVE_WORDS = (
     "下降",
@@ -167,8 +176,27 @@ def _mask(text: str, spans: Sequence[tuple[int, int]]) -> str:
     return "".join(characters)
 
 
+def _is_year_context(text: str, start: int, end: int) -> bool:
+    before = text[max(0, start - 16) : start]
+    after = text[end : end + 16]
+    if YEAR_CONTEXT_BEFORE_RE.search(before) or YEAR_CONTEXT_AFTER_RE.search(after):
+        return True
+    if YEAR_MEASURE_AFTER_RE.match(after):
+        return False
+    context = text[max(0, start - 24) : end + 24]
+    return bool(
+        re.search(r"FY|财年|年度|季度|年|20\d{2}\s*Q[1-4]", context, re.IGNORECASE)
+    )
+
+
 def _whitelist_spans(text: str) -> list[tuple[int, int]]:
-    return [match.span() for pattern in WHITELIST_PATTERNS for match in pattern.finditer(text)]
+    spans = [match.span() for pattern in WHITELIST_PATTERNS for match in pattern.finditer(text)]
+    spans.extend(
+        match.span()
+        for match in YEAR_TOKEN_RE.finditer(text)
+        if _is_year_context(text, *match.span())
+    )
+    return spans
 
 
 def _snippet(text: str, start: int, end: int, radius: int = 36) -> str:
@@ -226,9 +254,16 @@ def _evidence_numbers(doc_evidences: Sequence[str]) -> list[EvidenceNumber]:
     numbers: list[EvidenceNumber] = []
     for evidence in doc_evidences:
         masked = _mask(evidence, _whitelist_spans(evidence))
+        scales = (1.0, 1e4, 1e6, 1e8) if "|" in evidence else (1.0,)
         for match in BARE_NUMBER_RE.finditer(masked):
             claim = _claim_from_match(match)
-            numbers.append(EvidenceNumber(value=claim.numeric * claim.scale, epsilon=claim.epsilon))
+            for scale in scales:
+                numbers.append(
+                    EvidenceNumber(
+                        value=claim.numeric * claim.scale * scale,
+                        epsilon=claim.epsilon * scale,
+                    )
+                )
     return numbers
 
 
@@ -479,7 +514,18 @@ class NumericVerifier:
             if metric_id not in self.metrics:
                 mismatches.append(self._unknown_metric(metric_id, draft, tag.span(), None))
 
-        mask_spans = anchored_spans + [tag.span() for tag in anchor_tags] + _whitelist_spans(draft)
+        malformed_anchor_tags = list(MALFORMED_METRIC_ANCHOR_RE.finditer(draft))
+        for tag in malformed_anchor_tags:
+            mismatches.append(
+                self._unknown_metric(tag.group(0)[1:-1], draft, tag.span(), None)
+            )
+
+        mask_spans = (
+            anchored_spans
+            + [tag.span() for tag in anchor_tags]
+            + [tag.span() for tag in malformed_anchor_tags]
+            + _whitelist_spans(draft)
+        )
         masked = _mask(draft, mask_spans)
         mismatches.extend(self._audit_bare_numbers(draft, masked))
         mismatches.extend(self._citation_mismatches(draft))
@@ -488,7 +534,7 @@ class NumericVerifier:
         )
         return VerificationResult(
             passed=not mismatches,
-            checked_anchors=len(anchor_tags),
+            checked_anchors=len(anchor_tags) + len(malformed_anchor_tags),
             mismatches=mismatches,
         )
 

@@ -29,12 +29,12 @@ def parse_json_object(text: str) -> dict[str, Any]:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     try:
-        value = json.loads(cleaned)
+        value = json.loads(cleaned, strict=False)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
         if not match:
             raise
-        value = json.loads(match.group(0))
+        value = json.loads(match.group(0), strict=False)
     if not isinstance(value, dict):
         raise ValueError("model output must be a JSON object")
     return value

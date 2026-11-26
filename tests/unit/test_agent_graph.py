@@ -9,8 +9,14 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from packages.agent_core.graph import build_agent_graph, graph_config, postgres_checkpointer
-from packages.agent_core.nodes.planner import SubTask, repair_plan
+from packages.agent_core.nodes.planner import (
+    SubTask,
+    annotate_doc_tasks,
+    annotate_sql_tasks,
+    repair_plan,
+)
 from packages.agent_core.nodes.synthesizer import make_synthesize_node
+from packages.agent_core.nodes.workers import perform_doc_task
 from packages.agent_core.runtime import NodeServices
 from packages.agent_core.state import (
     AblationConfig,
@@ -187,6 +193,7 @@ def test_synthesizer_always_uses_large_model_for_doc_only() -> None:
         result = await node(
             {
                 "user_query": "调整后毛利率是多少？",
+                "route_type": "rag_only",
                 "doc_evidences": [
                     {
                         "doc_id": "doc-1",
@@ -203,6 +210,10 @@ def test_synthesizer_always_uses_large_model_for_doc_only() -> None:
         assert result["draft_report"].startswith("根据口径手册")
         assert len(llm.large_calls) == 1
         assert llm.small_calls == []
+        assert "[M_id]" not in llm.large_calls[0]
+        assert "[M1]" not in llm.large_calls[0]
+        assert "MetricRecord" not in llm.large_calls[0]
+        assert "Calculation ledger" not in llm.large_calls[0]
 
     asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
 
@@ -376,6 +387,55 @@ def test_planner_repairs_dependency_cycle() -> None:
     assert was_repaired is True
     assert [task.id for task in repaired] == ["T1", "T2"]
     assert repaired[0].deps == []
+
+
+def test_sql_hybrid_plan_annotates_quarterly_review_filter() -> None:
+    tasks = [
+        SubTask(id="T1", description="查阅口径手册确认运费定义", tool_type="doc"),
+        SubTask(id="T2", description="计算 2024Q3 运费", tool_type="sql", deps=["T1"]),
+    ]
+    annotated = annotate_doc_tasks(
+        tasks,
+        "先查阅口径手册确认运费的定义，再计算 2024Q3 的运费，并结合对应季度的区域复盘说明主要变化。",
+    )
+    annotated = annotate_sql_tasks(
+        annotated,
+        "先查阅口径手册确认运费的定义，再计算 2024Q3 的运费，并结合对应季度的区域复盘说明主要变化。",
+    )
+    doc_tasks = [task for task in annotated if task.tool_type == "doc"]
+    sql_task = next(task for task in annotated if task.tool_type == "sql")
+    assert {task.doc_type for task in doc_tasks} == {"metric_manual", "quarterly_review"}
+    assert "不要按区域、季度或品类分组" in sql_task.description
+    review = next(task for task in doc_tasks if task.doc_type == "quarterly_review")
+    assert review.fiscal_period == "2024Q3"
+
+
+def test_sql_hybrid_doc_worker_passes_doc_type_and_period(tmp_path: Path) -> None:
+    mcp = FakeMCP(tmp_path)
+
+    async def run() -> None:
+        llm = FakeLLM()
+        await perform_doc_task(
+            make_services(llm, mcp),
+            {
+                "task": {
+                    "id": "T_REVIEW",
+                    "description": "检索 2024Q3 区域经营复盘",
+                    "tool_type": "doc",
+                    "deps": [],
+                    "corpus_scope": "internal",
+                    "doc_type": "quarterly_review",
+                    "fiscal_period": "2024Q3",
+                },
+                "thread_id": "doc-filter-test",
+                "user_query": "计算 2024Q3 运费并结合区域复盘",
+            },
+        )
+
+    asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
+    calls = [arguments for name, arguments in mcp.calls if name == "search_docs"]
+    assert calls[0]["doc_type"] == "quarterly_review"
+    assert calls[0]["fiscal_period"] == "2024Q3"
 
 
 def test_high_cost_sql_triggers_hitl_gate(tmp_path: Path) -> None:

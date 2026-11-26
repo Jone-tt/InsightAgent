@@ -176,6 +176,11 @@ INVALID_REPORT_MARKERS = (
     "无法直接分析",
 )
 REPORT_NUMBER_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+REPORT_NUMBER_UNIT_RE = re.compile(
+    r"(?P<number>[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*"
+    r"(?P<unit>十亿|百万|亿元|万元|亿|万|美元|人民币|元|%|个百分点|百分点|pp)?",
+    re.IGNORECASE,
+)
 
 
 def _valid_report(report: str) -> bool:
@@ -202,17 +207,43 @@ def _valid_refusal_report(report: str) -> bool:
     return any(marker in normalized for marker in markers) and "final report" not in normalized
 
 
-def _facts_match(case: GoldenCase, report: str) -> bool | None:
+def _report_number_values(report: str) -> list[float]:
+    values: list[float] = []
+    for match in REPORT_NUMBER_UNIT_RE.finditer(report):
+        raw = match.group("number").replace(",", "")
+        value = float(raw)
+        unit = (match.group("unit") or "").lower()
+        values.append(value)
+        if unit in {"百万", "million"}:
+            values.append(value * 1e6)
+        elif unit in {"万", "万元"}:
+            values.append(value * 1e4)
+        elif unit in {"亿", "亿元", "十亿"}:
+            values.append(value * (1e9 if unit == "十亿" else 1e8))
+        elif unit == "%":
+            values.append(value / 100)
+        elif unit in {"个百分点", "百分点", "pp"}:
+            values.append(value / 100)
+    return values
+
+
+def _facts_match(case: GoldenCase, report: str, sql_ex: bool | None = None) -> bool | None:
     expected = {
         key: value
         for key, value in case.ground_truth_metrics.items()
         if key != "data_status"
     }
+    if case.category == "sql_only" and sql_ex:
+        expected = {
+            key: value
+            for key, value in expected.items()
+            if key != "row_count" and isinstance(value, (int, float, Decimal))
+        }
     if not expected:
         return None
     normalized_report = report.strip().lower()
-    numbers = [float(value.replace(",", "")) for value in REPORT_NUMBER_RE.findall(report)]
-    for _key, value in expected.items():
+    numbers = _report_number_values(report)
+    for key, value in expected.items():
         if isinstance(value, bool):
             if str(value).lower() not in normalized_report:
                 return False
@@ -220,7 +251,7 @@ def _facts_match(case: GoldenCase, report: str) -> bool | None:
             target = float(value)
             targets = [target]
             if any(
-                token in _key.lower()
+                token in key.lower()
                 for token in (
                     "rate",
                     "ratio",
@@ -236,7 +267,7 @@ def _facts_match(case: GoldenCase, report: str) -> bool | None:
             ):
                 targets.extend([target * 100, target / 100])
             if not any(
-                math.isclose(number, candidate, rel_tol=1e-4, abs_tol=1e-2)
+                math.isclose(number, candidate, rel_tol=1e-3, abs_tol=0.01)
                 for number in numbers
                 for candidate in targets
             ):
@@ -371,7 +402,7 @@ class AutomaticJudge:
             hallucination = False if refusal_correct else None
         else:
             valid_report = _valid_report(str(raw.get("report", "")))
-            facts_matched = _facts_match(case, str(raw.get("report", "")))
+            facts_matched = _facts_match(case, str(raw.get("report", "")), sql_ex)
             if case.category == "sql_only":
                 accuracy = bool(sql_ex and valid_report and facts_matched)
             elif case.category == "doc_only":

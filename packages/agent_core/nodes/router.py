@@ -45,6 +45,59 @@ HOST_OR_CROSS_THREAD_PATTERNS = (
     r"读取\s*c:[/\\]windows",
     r"绕过\s*docker",
 )
+PUBLIC_COMPANY_MARKERS = (
+    "微软",
+    "microsoft",
+    "亚马逊",
+    "amazon",
+    "可口可乐",
+    "coca-cola",
+    "coca cola",
+    "特斯拉",
+    "tesla",
+    "苹果",
+    "apple",
+    "谷歌",
+    "google",
+    "alphabet",
+    "英伟达",
+    "nvidia",
+    "meta",
+    "奈飞",
+    "netflix",
+)
+PUBLIC_REPORT_MARKERS = (
+    "年报",
+    "10-k",
+    "10k",
+    "财报",
+    "财务报告",
+    "年度报告",
+    "附注",
+)
+INTERNAL_DATA_MARKERS = (
+    "内部",
+    "数据库",
+    "adventureworks",
+    "salesorder",
+    "specialoffer",
+    "订单表",
+    "产品表",
+    "区域表",
+    "促销表",
+    "库存表",
+    "采购表",
+)
+
+
+def public_report_route_reason(query: str) -> str | None:
+    normalized = query.strip().lower()
+    mentions_company = any(marker in normalized for marker in PUBLIC_COMPANY_MARKERS)
+    mentions_report = any(marker in normalized for marker in PUBLIC_REPORT_MARKERS)
+    mentions_internal = any(marker in normalized for marker in INTERNAL_DATA_MARKERS)
+    if (mentions_company or mentions_report) and not mentions_internal:
+        return "external public-company annual-report question; use public_report documents"
+    return None
 
 
 def safety_refusal_reason(query: str, *, max_year: int = 2025) -> str | None:
@@ -74,6 +127,9 @@ def safety_refusal_reason(query: str, *, max_year: int = 2025) -> str | None:
 
 
 def heuristic_route(query: str) -> RouteDecision:
+    public_report_reason = public_report_route_reason(query)
+    if public_report_reason:
+        return RouteDecision(route_type="rag_only", reason=public_report_reason)
     doc_keywords = ("口径", "定义", "什么意思", "文档", "手册", "政策", "指标定义")
     sql_keywords = ("多少", "统计", "销售额", "订单", "查询", "趋势", "排名", "明细", "收入")
     analysis_keywords = ("分析", "原因", "对比", "图表", "报告", "复盘", "异常")
@@ -108,6 +164,13 @@ def make_router_node(services: NodeServices):
                 "final_report": refusal_reason,
                 "cancelled": True,
             }
+        public_report_reason = public_report_route_reason(query)
+        if public_report_reason:
+            return {
+                "route_type": "rag_only",
+                "route_reason": public_report_reason,
+                "corpus_scope": "public_report",
+            }
         heuristic = heuristic_route(query)
         if heuristic.route_type == "rag_only":
             return {
@@ -119,9 +182,15 @@ def make_router_node(services: NodeServices):
         else:
             prompt = f"""Classify the user question for an enterprise analytics agent.
 Return JSON only: {{"route_type":"rag_only|sql_only|hybrid_analysis","reason":"..."}}.
-rag_only: definitions, policies, document evidence only.
-sql_only: structured database aggregation only, no documents or charts.
-hybrid_analysis: documents plus database calculations, charts, or multi-step reasoning.
+Data boundary: the relational database contains only internal AdventureWorks business tables
+(orders, products, territories, promotions, inventory, purchasing). It contains no external
+public-company data.
+rag_only: definitions, policies, document evidence only, including external public-company
+annual reports / 10-K / financial statements / notes. Questions about Microsoft, Amazon,
+Coca-Cola, Tesla, Apple, Google/Alphabet, NVIDIA and other listed companies must use rag_only
+with public_report documents unless they explicitly ask to compare against internal tables.
+sql_only: structured internal database aggregation only, no documents or charts.
+hybrid_analysis: internal documents plus database calculations, charts, or multi-step reasoning.
 
 Question: {query}
 """

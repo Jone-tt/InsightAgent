@@ -19,3 +19,4 @@ data/bird_financial/raw/
 data/excluded_reports/
 data/ingest_cache/
 data/pdfs/*.png
+eval/results/
