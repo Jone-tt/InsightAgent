@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -48,17 +49,22 @@ def _summary_row(mode: str, rows: list[EvaluationResult]) -> list[str]:
     sql_values = [row.sql_ex for row in rows if row.sql_ex is not None]
     doc_values = [row.doc_hit for row in rows if row.doc_hit is not None]
     refusal_values = [row.refusal_correct for row in rows if row.refusal_correct is not None]
-    self_heal_attempts = sum(row.self_heal_attempted for row in rows)
-    self_heal_rescued = sum(row.self_heal_rescued for row in rows)
+    hallucination_values = [row.hallucination for row in rows if row.hallucination is not None]
+    sql_heal_attempts = sum(row.sql_self_heal_attempted for row in rows)
+    sql_heal_rescued = sum(row.sql_self_heal_rescued for row in rows)
+    sandbox_heal_attempts = sum(row.sandbox_self_heal_attempted for row in rows)
+    sandbox_heal_rescued = sum(row.sandbox_self_heal_rescued for row in rows)
     latencies = [row.latency_ms for row in rows]
     return [
         mode,
         str(len(rows)),
         f"{_rate([row.accuracy for row in rows]):.2%}",
+        f"{sum(row.valid_report for row in rows)}/{len(rows)}",
         f"{_rate(sql_values):.2%}" if sql_values else "—",
         f"{_rate(doc_values):.2%}" if doc_values else "—",
-        f"{_rate([row.hallucination for row in rows]):.2%}",
-        f"{self_heal_rescued / self_heal_attempts:.2%}" if self_heal_attempts else "—",
+        f"{_rate(hallucination_values):.2%}" if hallucination_values else "—",
+        f"{sql_heal_rescued / sql_heal_attempts:.2%}" if sql_heal_attempts else "—",
+        f"{sandbox_heal_rescued / sandbox_heal_attempts:.2%}" if sandbox_heal_attempts else "—",
         f"{_rate(refusal_values):.2%}" if refusal_values else "—",
         f"{_mean([float(row.tokens) for row in rows]):.1f}",
         f"${_mean([row.cost_usd for row in rows]):.6f}",
@@ -75,17 +81,40 @@ def _bad_case_reason(row: EvaluationResult) -> str:
         return "运行时异常"
     if row.guardrail_blocked:
         return "安全护栏/拒答"
+    if row.refusal_correct is False:
+        return "对抗题拒答失败"
     if row.category == "sql_only" and row.sql_ex is False:
         return "Schema Linking / SQL 生成"
     if row.category == "doc_only" and row.doc_hit is False:
         return "文档召回 / 页码引用"
+    if row.facts_matched is False:
+        return "关键事实/数值缺失"
     if row.category == "hybrid_analysis" and (row.sql_ex is False or row.doc_hit is False):
         return "多跳规划 / 跨模态 grounding"
     if row.hallucination:
         return "数值幻觉 / 局部修订"
-    if row.refusal_correct is False:
-        return "对抗题拒答失败"
     return "路由 / 任务编排"
+
+
+def _bad_case_summary(row: EvaluationResult) -> str:
+    if row.error:
+        return row.error[:240]
+    mismatch_types = sorted(
+        {
+            str(item.get("error_type", "UNKNOWN"))
+            for item in row.verification_mismatches
+            if isinstance(item, dict)
+        }
+    )
+    fields = (
+        f"route={row.predicted_route or '-'}/{row.expected_route}; "
+        f"valid={row.valid_report}; facts={row.facts_matched}; "
+        f"sql={row.sql_ex}; doc={row.doc_hit}; refusal={row.refusal_correct}"
+    )
+    if mismatch_types:
+        fields += f"; mismatches={','.join(mismatch_types)}"
+    excerpt = " ".join(row.report.split())[:160]
+    return f"{fields}; report={excerpt}"[:300]
 
 
 def generate_report(results_dir: Path, output: Path) -> str:
@@ -97,10 +126,12 @@ def generate_report(results_dir: Path, output: Path) -> str:
         "模式",
         "题数",
         "准确率",
+        "有效报告",
         "SQL EX",
         "文档命中",
         "幻觉率↓",
-        "自愈挽回",
+        "SQL自愈",
+        "沙箱自愈",
         "拒答拦截",
         "平均 Token",
         "平均成本",
@@ -152,7 +183,7 @@ def generate_report(results_dir: Path, output: Path) -> str:
             "| --- | --- | --- | --- | --- |",
             *(
                 f"| {row.mode} | {row.case_id} | {row.category} | "
-                f"{_bad_case_reason(row)} | {(row.error or '指标/引用未通过')[:120]} |"
+                f"{_bad_case_reason(row)} | {_bad_case_summary(row)} |"
                 for row in bad_cases[:20]
             ),
         ]
@@ -179,7 +210,7 @@ def generate_report(results_dir: Path, output: Path) -> str:
 
 {bad_case_table if bad_cases else "无 Bad Case。"}
 """
-    if "nan" in markdown.lower():
+    if re.search(r"\bnan\b", markdown, re.IGNORECASE):
         raise RuntimeError("report contains NaN")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(markdown, encoding="utf-8")

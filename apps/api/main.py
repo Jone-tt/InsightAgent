@@ -8,11 +8,13 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
+import psycopg
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
+import docker
 from apps.api.runtime import (
     cleanup_expired_workspaces,
     periodic_workspace_cleanup,
@@ -59,8 +61,30 @@ def get_resume_runner() -> Callable[..., Awaitable[dict[str, Any]]]:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> JSONResponse:
+    settings = Settings()
+    checks: dict[str, bool] = {"postgres": False, "docker": False}
+    try:
+        dsn = settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+        async with await psycopg.AsyncConnection.connect(dsn, connect_timeout=3) as connection:
+            await (await connection.execute("SELECT 1")).fetchone()
+        checks["postgres"] = True
+    except Exception:
+        checks["postgres"] = False
+    client = None
+    try:
+        client = docker.from_env()
+        checks["docker"] = bool(client.ping())
+    except Exception:
+        checks["docker"] = False
+    finally:
+        if client is not None:
+            client.close()
+    ok = all(checks.values())
+    return JSONResponse(
+        status_code=200 if ok else 503,
+        content={"status": "ok" if ok else "unhealthy", "checks": checks},
+    )
 
 
 @app.post("/api/chat/stream")

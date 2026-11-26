@@ -5,7 +5,8 @@ CREATE OR REPLACE FUNCTION agent_system.hybrid_search(
     p_fiscal_period TEXT DEFAULT NULL,
     p_bm25_limit INTEGER DEFAULT 20,
     p_vector_limit INTEGER DEFAULT 20,
-    p_rrf_k INTEGER DEFAULT 60
+    p_rrf_k INTEGER DEFAULT 60,
+    p_corpus_scope TEXT DEFAULT NULL
 )
 RETURNS TABLE (
     chunk_id BIGINT,
@@ -21,12 +22,22 @@ WITH filtered AS (
     FROM agent_system.doc_chunks
     WHERE (p_doc_type IS NULL OR doc_type = p_doc_type)
       AND (p_fiscal_period IS NULL OR fiscal_period = p_fiscal_period)
+      AND (
+          p_corpus_scope IS NULL
+          OR (p_corpus_scope = 'public_report' AND doc_type = 'annual_report')
+          OR (p_corpus_scope = 'internal' AND doc_type IN ('metric_manual', 'quarterly_review', 'business_document'))
+      )
 ),
 bm25_ranked AS (
     SELECT id, paradedb.score(id) AS score
     FROM agent_system.doc_chunks
     WHERE (p_doc_type IS NULL OR doc_type = p_doc_type)
       AND (p_fiscal_period IS NULL OR fiscal_period = p_fiscal_period)
+      AND (
+          p_corpus_scope IS NULL
+          OR (p_corpus_scope = 'public_report' AND doc_type = 'annual_report')
+          OR (p_corpus_scope = 'internal' AND doc_type IN ('metric_manual', 'quarterly_review', 'business_document'))
+      )
       AND content_tokenized &&& p_query_tokenized
     ORDER BY score DESC
     LIMIT p_bm25_limit
@@ -58,5 +69,5 @@ ORDER BY rrf_score DESC, chunk_id;
 $$;
 
 GRANT EXECUTE ON FUNCTION agent_system.hybrid_search(
-    TEXT, VECTOR(1024), TEXT, TEXT, INTEGER, INTEGER, INTEGER
+    TEXT, VECTOR(1024), TEXT, TEXT, INTEGER, INTEGER, INTEGER, TEXT
 ) TO agent_readonly;

@@ -82,6 +82,7 @@ class ExecuteSQLInput(BaseModel):
     sql: str = Field(min_length=1, max_length=200_000)
     thread_id: str = Field(min_length=1, max_length=128)
     step_id: str = Field(min_length=1, max_length=128)
+    compact: bool = False
 
     @field_validator("thread_id", "step_id")
     @classmethod
@@ -118,7 +119,7 @@ def _arrow_type(oid: int) -> pa.DataType:
         return pa.int16()
     if oid == 23:
         return pa.int32()
-    if oid in {700, 701}:
+    if oid in {700, 701, 1700}:
         return pa.float64()
     if oid == 1082:
         return pa.date32()
@@ -133,7 +134,7 @@ def _coerce_value(value: Any, oid: int) -> Any:
     if value is None:
         return None
     if oid == 1700:
-        return str(value)
+        return float(value)
     if oid in {114, 3802}:
         return json.dumps(value, ensure_ascii=False, default=str)
     if isinstance(value, (dict, list, tuple, Decimal, uuid.UUID)):
@@ -343,6 +344,7 @@ async def execute_readonly_sql(params: ExecuteSQLInput) -> ExecuteSQLResult:
     artifact_path = shared_dir / f"df_{params.step_id}.parquet"
     stats: dict[str, dict[str, Any]] = {}
     preview: list[dict[str, Any]] = []
+    preview_limit = settings.sql_max_result_rows
     row_count = 0
     column_types: dict[str, str] = {}
     cursor_name = f"mcp_{uuid.uuid4().hex}"
@@ -378,7 +380,11 @@ async def execute_readonly_sql(params: ExecuteSQLInput) -> ExecuteSQLResult:
                                 "min": None,
                                 "max": None,
                             }
-                    writer = pq.ParquetWriter(artifact_path, schema)
+                    writer = pq.ParquetWriter(
+                artifact_path,
+                schema,
+                compression="zstd" if params.compact else "snappy",
+            )
                     try:
                         while True:
                             batch = await cursor.fetchmany(1000)
@@ -398,7 +404,7 @@ async def execute_readonly_sql(params: ExecuteSQLInput) -> ExecuteSQLResult:
                             writer.write_table(pa.Table.from_arrays(arrays, schema=schema))
                             for row, oids_row in zip(batch, [oids] * len(batch), strict=True):
                                 row_count += 1
-                                if len(preview) < 20:
+                                if len(preview) < preview_limit:
                                     preview.append(
                                         {
                                             name: _json_value(value)
@@ -419,7 +425,7 @@ async def execute_readonly_sql(params: ExecuteSQLInput) -> ExecuteSQLResult:
                 "mean": float(entry["sum"] / non_null) if non_null else None,
                 "null_pct": round(entry["null_count"] / row_count, 6) if row_count else 0.0,
             }
-        if row_count <= 20 and row_count > len(preview):
+        if row_count <= preview_limit and row_count > len(preview):
             raise RuntimeError("preview capture incomplete")
         return ExecuteSQLResult(
             ok=True,
@@ -428,7 +434,7 @@ async def execute_readonly_sql(params: ExecuteSQLInput) -> ExecuteSQLResult:
                 row_count=row_count,
                 column_types=column_types,
                 numeric_stats=numeric_stats,
-                preview=preview if row_count <= 20 else preview[:5],
+                preview=preview if row_count <= preview_limit else preview[: min(5, preview_limit)],
             ),
         )
     except Exception as exc:

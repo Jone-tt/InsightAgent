@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
 from langgraph.errors import GraphInterrupt
 
 from packages.agent_core.nodes.hitl_gates import high_cost_sql_gate, manual_recovery_gate
+from packages.agent_core.nodes.planner import infer_corpus_scope
 from packages.agent_core.runtime import NodeServices, parse_json_object
 from packages.agent_core.state import WorkerInput
 from packages.mcp_servers.sql_safety import normalize_error_fingerprint
@@ -33,7 +36,6 @@ def _completed(task_id: str, result: dict[str, Any], **extra: Any) -> dict[str, 
 
 def _skipped(task_id: str, reason: str, **extra: Any) -> dict[str, Any]:
     return {
-        "completed_task_ids": [task_id],
         "task_status": {task_id: "skipped"},
         "task_results": {task_id: {"ok": False, "skipped": True, "reason": reason}},
         **extra,
@@ -42,21 +44,22 @@ def _skipped(task_id: str, reason: str, **extra: Any) -> dict[str, Any]:
 
 def _failed(task_id: str, error: str, **extra: Any) -> dict[str, Any]:
     return {
-        "completed_task_ids": [task_id],
         "task_status": {task_id: "failed"},
         "task_results": {task_id: {"ok": False, "error": error}},
         **extra,
     }
 
 
-async def _crag_scores(services: NodeServices, query: str, results: list[dict[str, Any]]) -> float:
+async def _crag_scores(
+    services: NodeServices, query: str, results: list[dict[str, Any]]
+) -> list[float]:
     if not services.ablation.enable_crag or not results:
-        return 1.0
+        return [1.0] * len(results)
     documents = [
-        f"{index}: {item.get('content_raw', '')[:1800]}" for index, item in enumerate(results)
+        f"{index}: {item.get('content_raw', '')[:1200]}" for index, item in enumerate(results)
     ]
-    prompt = f"""Score document relevance to the query from 0 to 1.
-Return JSON only: {{"scores":[0.0,1.0]}} with one score per document.
+    prompt = f"""Rate each document's relevance to the query from 0 to 1.
+Return JSON only: {{"scores":[...]}} with exactly {len(results)} numbers in document order.
 Query: {query}
 Documents:
 {chr(10).join(documents)}
@@ -64,11 +67,11 @@ Documents:
     try:
         payload = parse_json_object(await services.llm.chat_small(prompt, max_tokens=200))
         scores = [float(score) for score in payload.get("scores", [])]
-        if len(scores) != len(results):
-            return 0.0
-        return sum(scores) / len(scores)
+        if len(scores) < len(results):
+            scores.extend([0.0] * (len(results) - len(scores)))
+        return scores[: len(results)]
     except Exception:
-        return 0.0
+        return [0.0] * len(results)
 
 
 async def _rewrite_query(services: NodeServices, query: str) -> str:
@@ -124,41 +127,90 @@ async def perform_doc_task(services: NodeServices, params: WorkerInput) -> dict[
     task = params["task"]
     task_id = task["id"]
     query = task["description"]
+    scope = infer_corpus_scope(f"{params.get('user_query', '')} {query}")
+    threshold = max(0.5, services.ablation.crag_threshold)
+    scoring_query = f"{params.get('user_query', '')} {query}".strip()
     retries = int((params.get("retry_counts") or {}).get(task_id, 0))
     await _hook_start(services, task)
     try:
+        qualified: list[dict[str, Any]] = []
+        qualified_scores: list[float] = []
         for attempt in range(retries, 3):
             results = await services.mcp.call_tool(
                 "search_docs",
-                {"query": query, "top_k": 5},
+                {"query": query, "top_k": 5, "corpus_scope": scope},
             )
             hits = list(results.get("results") or [])
-            score = await _crag_scores(services, query, hits)
-            if score >= services.ablation.crag_threshold or attempt >= 2:
+            scores = await _crag_scores(services, scoring_query, hits)
+            qualified = [
+                hit for hit, score in zip(hits, scores, strict=True) if score >= threshold
+            ]
+            qualified_scores = [
+                score
+                for hit, score in zip(hits, scores, strict=True)
+                if score >= threshold
+            ]
+            if qualified or attempt >= 2:
                 break
             retries += 1
             query = await _rewrite_query(services, query)
+        if not qualified:
+            decision = await manual_recovery_gate(
+                {
+                    "task_id": task_id,
+                    "tool_type": "doc",
+                    "error": "未检索到相关口径文档",
+                    "corpus_scope": scope,
+                    "crag_threshold": threshold,
+                }
+            )
+            if decision.get("action") == "skip":
+                return _skipped(
+                    task_id,
+                    "未检索到相关口径文档",
+                    doc_grounding_status="UNFOUND",
+                    retry_counts={task_id: retries},
+                )
+            return _failed(
+                task_id,
+                "未检索到相关口径文档",
+                doc_grounding_status="UNFOUND",
+                retry_counts={task_id: retries},
+            )
         evidences = [
             {
                 "task_id": task_id,
+                "chunk_id": int(hit.get("chunk_id", 0)),
                 "doc_id": hit["doc_id"],
                 "doc_title": hit.get("doc_title", ""),
                 "page_no": int(hit["page_no"]),
                 "content_raw": hit.get("content_raw", ""),
                 "has_table": bool(hit.get("has_table")),
+                "corpus_scope": hit.get("corpus_scope", scope),
                 "score": float(hit.get("score", 0.0)),
+                "crag_score": float(crag_score),
             }
-            for hit in hits
+            for hit, crag_score in zip(qualified, qualified_scores, strict=True)
         ]
-        definitions = await _extract_metric_definitions(services, task_id, hits)
-        result = {"ok": True, "query": query, "documents": len(evidences), "crag_score": score}
+        definitions = await _extract_metric_definitions(services, task_id, qualified)
+        result = {
+            "ok": True,
+            "query": query,
+            "documents": len(evidences),
+            "corpus_scope": scope,
+            "crag_score": sum(qualified_scores) / len(qualified_scores),
+            "doc_grounding_status": "FOUND",
+        }
         return _completed(
             task_id,
             result,
             doc_evidences=evidences,
+            doc_grounding_status="FOUND",
             metric_definitions=definitions,
             retry_counts={task_id: retries},
         )
+    except GraphInterrupt:
+        raise
     except Exception as exc:
         return _failed(task_id, str(exc))
     finally:
@@ -242,7 +294,12 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
                         continue
                 executed = await services.mcp.call_tool(
                     "execute_readonly_sql",
-                    {"sql": sql, "thread_id": params["thread_id"], "step_id": task_id},
+                    {
+                        "sql": sql,
+                        "thread_id": params["thread_id"],
+                        "step_id": task_id,
+                        "compact": services.ablation.enable_parquet_compaction,
+                    },
                 )
                 if (
                     executed.get("ok")
@@ -339,7 +396,12 @@ async def _generate_code(services: NodeServices, params: WorkerInput, correction
     prompt = f"""Write Python code for a hardened pandas/matplotlib sandbox.
 Return JSON only: {{"code":"..."}}.
 The runtime already provides load_df(name), record_metric(...), save_chart(fig,name), pd, and plt.
+record_metric signature:
+record_metric(metric_id, entity, metric, period, value, unit, source_artifact).
 Use only input artifact basenames. Do not use network or write outside /work/output.
+You MUST call record_metric(...) for every key numeric result used in the report.
+Use metric_id values M1, M2, M3, ... and numeric units raw, ratio, pct_point, or currency.
+Numeric Parquet columns are numeric; use df[column].mean()/min()/max() directly.
 Task: {params["task"]["description"]}
 Artifacts:
 {json.dumps(artifacts, ensure_ascii=False)}
@@ -352,15 +414,32 @@ Correction: {correction}
     return code
 
 
+def _nonempty_parquet_artifacts(artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    valid: list[dict[str, Any]] = []
+    for artifact in artifacts:
+        path = Path(str(artifact.get("path", "")))
+        if path.suffix != ".parquet" or not path.is_file() or path.stat().st_size == 0:
+            continue
+        try:
+            if pq.ParquetFile(path).metadata.num_rows > 0:
+                valid.append(artifact)
+        except Exception:
+            continue
+    return valid
+
+
 async def perform_sandbox_task(services: NodeServices, params: WorkerInput) -> dict[str, Any]:
     task = params["task"]
     task_id = task["id"]
     retries = int((params.get("retry_counts") or {}).get(task_id, 0))
     history = list((params.get("error_fingerprints") or {}).get(task_id, []))
-    artifacts = list(params.get("artifact_refs") or [])
+    artifacts = _nonempty_parquet_artifacts(list(params.get("artifact_refs") or []))
     await _hook_start(services, task)
     try:
-        code = await _generate_code(services, params)
+        if not artifacts:
+            return _failed(task_id, "sandbox requires at least one non-empty Parquet input")
+        effective_params = {**params, "artifact_refs": artifacts}
+        code = await _generate_code(services, effective_params)
         errors: list[dict[str, Any]] = []
         for attempt in range(retries, 4):
             result = await services.mcp.call_tool(
@@ -377,6 +456,9 @@ async def perform_sandbox_task(services: NodeServices, params: WorkerInput) -> d
                 metrics_path = result.get("metrics_path")
                 if metrics_path and Path(metrics_path).is_file():
                     metrics = json.loads(Path(metrics_path).read_text(encoding="utf-8"))
+                metrics = _normalize_sandbox_metrics(
+                    metrics, list(params.get("calc_results_json") or [])
+                )
                 return _completed(
                     task_id,
                     {"ok": True, "sandbox": result, "attempts": attempt + 1},
@@ -433,7 +515,7 @@ async def perform_sandbox_task(services: NodeServices, params: WorkerInput) -> d
             retries += 1
             code = await _generate_code(
                 services,
-                params,
+                effective_params,
                 f"Fix {fingerprint}. stderr: {result.get('stderr_tail', '')[-1200:]}",
             )
         return _failed(task_id, "sandbox retry loop ended", sandbox_errors=errors)
@@ -481,6 +563,95 @@ def make_doc_direct_node(services: NodeServices):
     return doc_direct_node
 
 
+def _metric_unit(column: str) -> str:
+    name = column.lower()
+    if any(token in name for token in ("rate", "ratio", "margin", "pct", "percent", "占比")):
+        return "ratio"
+    if any(
+        token in name
+        for token in (
+            "amount",
+            "sales",
+            "revenue",
+            "freight",
+            "cost",
+            "price",
+            "利润",
+            "销售额",
+            "运费",
+            "成本",
+        )
+    ):
+        return "currency"
+    return "raw"
+
+
+def _used_metric_indexes(items: list[dict[str, Any]]) -> list[int]:
+    return [
+        int(match.group(1))
+        for item in items
+        if (match := re.fullmatch(r"M(\d+)", str(item.get("id", ""))))
+    ]
+
+
+def _normalize_sandbox_metrics(
+    metrics: list[dict[str, Any]], existing: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    start_index = max(_used_metric_indexes(existing), default=0) + 1
+    normalized: list[dict[str, Any]] = []
+    for offset, raw in enumerate(metrics):
+        item = dict(raw)
+        metric_name = str(item.get("metric") or item.pop("metric_id", "metric"))
+        item.pop("metric_id", None)
+        item["id"] = f"M{start_index + offset}"
+        item["metric"] = metric_name
+        if str(item.get("unit", "")).lower() == "pct_point" and any(
+            token in metric_name.lower()
+            for token in ("rate", "growth", "pct", "percent", "ratio", "占比", "增长率", "比率")
+        ):
+            value = float(item["value"])
+            item["value"] = value / 100 if abs(value) > 1 else value
+            item["unit"] = "ratio"
+        normalized.append(item)
+    return normalized
+
+
+def _artifact_metric_records(
+    task_id: str, artifact: dict[str, Any], *, start_index: int = 1
+) -> list[dict[str, Any]]:
+    numeric_types = {
+        "bigint",
+        "smallint",
+        "integer",
+        "real",
+        "double precision",
+        "numeric",
+    }
+    records: list[dict[str, Any]] = []
+    for row in artifact.get("preview") or []:
+        for column, value in row.items():
+            if len(records) >= 20 or value is None:
+                continue
+            if artifact.get("column_types", {}).get(column) not in numeric_types:
+                continue
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            records.append(
+                {
+                    "id": f"M{start_index + len(records)}",
+                    "entity": task_id,
+                    "metric": column,
+                    "period": "unknown",
+                    "value": numeric,
+                    "unit": _metric_unit(column),
+                    "source_artifact": str(artifact.get("path", "unknown")),
+                }
+            )
+    return records
+
+
 def make_sql_direct_node(services: NodeServices):
     async def sql_direct_node(state: dict[str, Any]) -> dict[str, Any]:
         from packages.agent_core.runtime import worker_input_from_state
@@ -491,6 +662,17 @@ def make_sql_direct_node(services: NodeServices):
             "tool_type": "sql",
             "deps": [],
         }
-        return await perform_sql_task(services, worker_input_from_state(state, task))
+        result = await perform_sql_task(services, worker_input_from_state(state, task))
+        task_result = result.get("task_results", {}).get("direct_sql") or {}
+        artifact = task_result.get("artifact")
+        if task_result.get("ok") and artifact:
+            start_index = max(
+                _used_metric_indexes(list(state.get("calc_results_json") or [])), default=0
+            ) + 1
+            result["calc_results_json"] = [
+                {"id": "direct_sql", "task_id": "direct_sql", "type": "artifact", **artifact},
+                *_artifact_metric_records("direct_sql", artifact, start_index=start_index),
+            ]
+        return result
 
     return sql_direct_node

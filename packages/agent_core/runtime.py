@@ -49,6 +49,7 @@ def worker_input_from_state(state: dict[str, Any], task: dict[str, Any]) -> Work
         metric_definitions=list(state.get("metric_definitions") or []),
         linked_schema=list(state.get("linked_schema") or []),
         artifact_refs=list(state.get("artifact_refs") or []),
+        calc_results_json=list(state.get("calc_results_json") or []),
         retry_counts=dict(state.get("retry_counts") or {}),
         error_fingerprints={
             key: list(value) for key, value in (state.get("error_fingerprints") or {}).items()

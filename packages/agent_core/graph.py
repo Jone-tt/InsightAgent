@@ -62,6 +62,7 @@ def build_agent_graph(
             "rag_only": "doc_direct",
             "sql_only": "sql_direct",
             "hybrid_analysis": "planner",
+            "refusal": END,
         },
     )
     builder.add_edge("planner", "hitl_plan")

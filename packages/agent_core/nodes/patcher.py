@@ -9,6 +9,7 @@ from packages.agent_core.runtime import NodeServices
 def make_patcher_node(services: NodeServices):
     async def patcher_node(state: dict[str, Any]) -> dict[str, Any]:
         prompt = f"""Patch only the mismatched sentences in the draft report.
+Each numeric claim must keep exactly one correct [M_id] anchor; remove extra adjacent anchors.
 Do not rerun analysis, add new facts, or rewrite unaffected paragraphs.
 Return the full corrected report text only.
 

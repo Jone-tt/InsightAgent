@@ -4,8 +4,10 @@ from pathlib import Path
 import pandas as pd
 
 from ingest.doc_ingestor import (
+    _deduplicate_raw_chunks,
     _fallback_table_markdown,
     _fit_prefix,
+    _is_noise_text,
     _page_index_text,
     _row_page,
     _valid_markdown_table,
@@ -15,7 +17,20 @@ from ingest.doc_ingestor import (
 from ingest.schema_indexer import ColumnMetadata, TableMetadata, build_ddl
 from ingest.text_processing import load_custom_dictionary, tokenize_chinese
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_noise_filter_and_exact_chunk_deduplication() -> None:
+    assert _is_noise_text("___________________")
+    assert _is_noise_text("o")
+    assert _is_noise_text(" | - ")
+    assert not _is_noise_text("净销售额 100")
+    chunks = [
+        {"page_no": 1, "section_title": "S", "content_raw": "same", "has_table": False},
+        {"page_no": 1, "section_title": "S", "content_raw": "same", "has_table": False},
+        {"page_no": 2, "section_title": "S", "content_raw": "same", "has_table": False},
+    ]
+    assert len(_deduplicate_raw_chunks(chunks)) == 2
 
 
 def test_custom_dictionary_preserves_business_terms() -> None:

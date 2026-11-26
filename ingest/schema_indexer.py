@@ -383,6 +383,9 @@ async def index_schemas(
                 )
             async with connection.cursor() as cursor:
                 await cursor.execute(
+                    "DROP INDEX IF EXISTS agent_system.schema_catalog_embedding_idx"
+                )
+                await cursor.execute(
                     """
                     CREATE INDEX IF NOT EXISTS schema_catalog_embedding_hnsw_idx
                     ON agent_system.schema_catalog USING hnsw (embedding vector_cosine_ops);

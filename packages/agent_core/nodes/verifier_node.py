@@ -42,7 +42,7 @@ def make_verifier_node(services: NodeServices):
             }
         result = NumericVerifier(
             _metric_ledger(state),
-            [item.get("content_raw", "") for item in state.get("doc_evidences") or []],
+            list(state.get("doc_evidences") or []),
         ).verify(state.get("draft_report", ""))
         if result.passed:
             return {

@@ -143,7 +143,7 @@ class LLMClient:
     ) -> None:
         self.settings = settings or get_settings()
         self.usage_tracker = usage_tracker or token_usage
-        self._chat_clients: dict[tuple[str, str], AsyncOpenAI] = {}
+        self._chat_clients: dict[tuple[str, str, float], AsyncOpenAI] = {}
         self._embedding_client: AsyncOpenAI | None = None
         self._rerank_http: httpx.AsyncClient | None = None
 
@@ -154,12 +154,17 @@ class LLMClient:
         else:
             base_url = self.settings.model_small_base_url
             api_key = self.settings.model_small_api_key.get_secret_value()
-        cache_key = (base_url, api_key)
+        timeout = (
+            self.settings.llm_timeout_seconds
+            if large
+            else self.settings.llm_small_timeout_seconds
+        )
+        cache_key = (base_url, api_key, timeout)
         if cache_key not in self._chat_clients:
             self._chat_clients[cache_key] = AsyncOpenAI(
                 api_key=api_key,
                 base_url=base_url,
-                timeout=self.settings.llm_timeout_seconds,
+                timeout=timeout,
                 max_retries=0,
                 http_client=_http_client(base_url, self.settings.llm_timeout_seconds),
             )

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_sandbox_renders_chinese_png_without_font_warnings() -> None:

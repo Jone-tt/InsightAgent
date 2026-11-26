@@ -33,7 +33,7 @@ from packages.common.vector_utils import vector_literal
 ROOT = Path(__file__).resolve().parents[1]
 PDF_DIR = ROOT / "data" / "pdfs"
 CACHE_DIR = ROOT / "data" / "ingest_cache"
-CACHE_VERSION = 9
+CACHE_VERSION = 10
 MAX_TEXT_CHUNK_CHARS = 1400
 MAX_TABLE_ROWS_PER_CHUNK = 30
 SMALL_TABLE_ROWS_PER_CHUNK = 2
@@ -116,6 +116,28 @@ def split_text(text: str, max_chars: int = MAX_TEXT_CHUNK_CHARS) -> list[str]:
     if current:
         chunks.append(current)
     return chunks
+
+
+def _is_noise_text(text: str) -> bool:
+    compact = re.sub(r"[\s_\-–—.•·|]+", "", text)
+    return len(compact) <= 1
+
+
+def _deduplicate_raw_chunks(raw_chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[int, str, str, bool]] = set()
+    unique: list[dict[str, Any]] = []
+    for chunk in raw_chunks:
+        key = (
+            int(chunk["page_no"]),
+            str(chunk["section_title"]),
+            str(chunk["content_raw"]).strip(),
+            bool(chunk["has_table"]),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(chunk)
+    return unique
 
 
 def _page_no(item: Any, fallback: int) -> int:
@@ -331,6 +353,9 @@ def chunks_from_document(path: Path, document: Any) -> list[ParsedChunk]:
                         "metadata": {
                             "source_path": path.relative_to(PDF_DIR).as_posix(),
                             "parser": f"docling-{getattr(docling, '__version__', 'unknown')}",
+                            "corpus_scope": (
+                                "public_report" if doc_type == "annual_report" else "internal"
+                            ),
                             "page_index_text": _page_index_text(page_texts[page_no - 1])
                             if page_texts and page_no <= len(page_texts)
                             else "",
@@ -343,6 +368,8 @@ def chunks_from_document(path: Path, document: Any) -> list[ParsedChunk]:
             continue
         text = _item_text(item)
         for part in split_text(text):
+            if _is_noise_text(part):
+                continue
             raw_chunks.append(
                 {
                     "page_no": current_page,
@@ -352,6 +379,9 @@ def chunks_from_document(path: Path, document: Any) -> list[ParsedChunk]:
                     "metadata": {
                         "source_path": path.relative_to(PDF_DIR).as_posix(),
                         "parser": f"docling-{getattr(docling, '__version__', 'unknown')}",
+                        "corpus_scope": (
+                            "public_report" if doc_type == "annual_report" else "internal"
+                        ),
                         "page_index_text": _page_index_text(page_texts[current_page - 1])
                         if page_texts and current_page <= len(page_texts)
                         else "",
@@ -376,6 +406,7 @@ def chunks_from_document(path: Path, document: Any) -> list[ParsedChunk]:
                 merged_chunks.append(dict(raw))
         raw_chunks = merged_chunks
 
+    raw_chunks = _deduplicate_raw_chunks(raw_chunks)
     chunks: list[ParsedChunk] = []
     for index, raw in enumerate(raw_chunks):
         previous_context = raw_chunks[index - 1]["content_raw"][-500:] if index else ""
@@ -589,6 +620,7 @@ async def store_document(
 
 async def ensure_indexes(connection: psycopg.AsyncConnection[dict[str, Any]]) -> None:
     async with connection.cursor() as cursor:
+        await cursor.execute("DROP INDEX IF EXISTS agent_system.doc_chunks_embedding_idx")
         await cursor.execute(
             """
             CREATE INDEX IF NOT EXISTS doc_chunks_embedding_hnsw_idx

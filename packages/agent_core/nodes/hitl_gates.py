@@ -4,7 +4,7 @@ from typing import Any
 
 from langgraph.types import interrupt
 
-from packages.agent_core.nodes.planner import SubTask, repair_plan
+from packages.agent_core.nodes.planner import SubTask, infer_corpus_scope, repair_plan
 from packages.agent_core.runtime import NodeServices
 
 
@@ -28,11 +28,17 @@ def make_hitl_plan_node(services: NodeServices):
                 "cancelled": True,
                 "pending_hitl": None,
                 "task_status": {task["id"]: "skipped" for task in state.get("plan", [])},
-                "completed_task_ids": [task["id"] for task in state.get("plan", [])],
             }
         plan = state.get("plan") or []
         if response.get("plan"):
             plan_tasks = [SubTask.model_validate(task) for task in response["plan"]]
+            scope = infer_corpus_scope(state["user_query"])
+            plan_tasks = [
+                task.model_copy(update={"corpus_scope": scope})
+                if task.tool_type == "doc"
+                else task
+                for task in plan_tasks
+            ]
             plan_tasks, _ = repair_plan(plan_tasks)
             plan = [task.model_dump() for task in plan_tasks]
         ambiguous = []

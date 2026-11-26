@@ -87,9 +87,68 @@ def test_polarity_checks(text: str, error_type: str | None) -> None:
         assert result.mismatches[0].error_type == error_type
 
 
+def test_doc_citation_must_exist_in_approved_evidence() -> None:
+    result = verify("结论见 [Doc#missing-P1]。")
+    assert result.passed is False
+    assert result.mismatches[0].error_type == "UNKNOWN_DOC_CITATION"
+
+    grounded = verify(
+        "结论见 [Doc#doc-1-P2]。",
+        [{"doc_id": "doc-1", "page_no": 2, "content_raw": "证据", "doc_title": "证据文档"}],
+    )
+    assert grounded.passed is True
+
+
+def test_internal_document_name_requires_matching_internal_evidence() -> None:
+    result = verify(
+        "根据口径手册，调整后毛利率采用管理口径 [Doc#public-1-P1]。",
+        [
+            {
+                "doc_id": "public-1",
+                "page_no": 1,
+                "content_raw": "public annual report",
+                "doc_title": "微软_Microsoft_2024_年报",
+            }
+        ],
+    )
+    assert result.passed is False
+    assert {item.error_type for item in result.mismatches} == {"MISSING_INTERNAL_DOC"}
+
+
+def test_math_formula_percentage_is_not_a_business_claim() -> None:
+    result = verify("调整后毛利率 = (毛利 / 净销售额) * 100%")
+    assert result.passed is True
+
+
+def test_quarter_year_token_is_not_a_business_number() -> None:
+    result = verify("2024Q2 的总订单数为 1603。", evidences=["2024Q2 订单数 1603"])
+    assert result.passed is True
+
+
+def test_file_path_digits_are_not_business_numbers() -> None:
+    result = verify(
+        "![区域销售表现](H:\\tmp\\agent_ws\\e2e_hybrid_279e6b85\\T3\\output\\chart_regional_sales_performance.png)"
+    )
+    assert result.passed is True
+
+
+def test_ungrounded_large_business_number_without_unit_is_rejected() -> None:
+    result = verify("销售额为 999999999")
+    assert result.passed is False
+    assert result.mismatches[0].error_type == "UNGROUNDED_NUMBER"
+
+
+def test_large_business_number_grounded_by_ledger_passes() -> None:
+    result = verify("销售额为 12452000")
+    assert result.passed is True
+
+
 def test_whitelist_prevents_false_positives() -> None:
     text = "2025年Q3，Top 3 区域，第1季度，详见 [Doc#2-P14]，共 5 个维度。"
-    result = verify(text)
+    result = verify(
+        text,
+        [{"doc_id": "2", "page_no": 14, "content_raw": "报告页码 14", "doc_title": "测试文档"}],
+    )
     assert result.passed is True
     assert result.mismatches == []
     assert result.checked_anchors == 0
@@ -203,6 +262,22 @@ def test_unicode_minus_is_supported() -> None:
     assert verify("比率为 −12.5% [M7]").passed is True
 
 
+def test_positive_level_value_with_lower_than_context_is_not_polarity_error() -> None:
+    ledger = MetricRecord(
+        id="M1",
+        entity="中央区",
+        metric="sales_last_year_mean",
+        period="last_year",
+        value=3_205_014.0767,
+        unit="currency",
+        source_artifact="sales.parquet",
+    )
+    result = NumericVerifier([ledger], []).verify(
+        "中央区当前销售额略低于去年的 3,205,014.0767 元 [M1]。"
+    )
+    assert result.passed is True
+
+
 def test_zero_truth_ignores_polarity() -> None:
     assert verify("变动为下降 0 [M6]").passed is True
 
@@ -247,7 +322,7 @@ def test_invalid_metric_unit_is_rejected() -> None:
 
 
 def test_verifier_has_no_llm_network_or_dynamic_code_dependencies() -> None:
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     forbidden = {
         "openai",
         "httpx",

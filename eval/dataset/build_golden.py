@@ -29,6 +29,14 @@ QUARTER_DOCS = {
     quarter: doc_id(f"区域经营复盘与异常事件纪要_{quarter}.pdf")
     for quarter in ("2024Q3", "2024Q4", "2025Q1", "2025Q2")
 }
+PUBLIC_DOCS = {
+    "amazon": doc_id("public_reports/亚马逊_Amazon_2024_年报.pdf"),
+    "microsoft": doc_id("public_reports/微软_Microsoft_2024_年报.pdf"),
+    "apple": doc_id("public_reports/苹果_Apple_2024_年报.pdf"),
+    "nvidia": doc_id("public_reports/英伟达_NVIDIA_2024_年报.pdf"),
+    "tesla": doc_id("public_reports/特斯拉_Tesla_2024_年报.pdf"),
+    "coca_cola": doc_id("public_reports/可口可乐_Coca-Cola_2024_年报.pdf"),
+}
 
 AW_LINES = """
 WITH order_lines AS (
@@ -277,41 +285,104 @@ def sql_cases() -> list[GoldenCase]:
         for index, (query, sql) in enumerate(specs, start=1)
     ]
 
-    bird_specs = [
+    advanced_specs = [
         (
-            "BIRD financial 中共有多少个账户？",
-            "SELECT count(*) AS account_count FROM bird_financial.account;",
+            "使用窗口函数计算净销售额前三的销售区域、排名及销售占比。",
+            AW_LINES
+            + """
+            , territory_sales AS (
+                SELECT territory, sum(net_line) AS net_sales
+                FROM order_lines GROUP BY territory
+            ), ranked AS (
+                SELECT territory, net_sales,
+                       row_number() OVER (ORDER BY net_sales DESC) AS rn,
+                       sum(net_sales) OVER () AS total_sales
+                FROM territory_sales
+            )
+            SELECT territory, net_sales, rn,
+                   net_sales / NULLIF(total_sales, 0) AS sales_share
+            FROM ranked WHERE rn <= 3 ORDER BY rn;
+            """,
         ),
         (
-            "BIRD financial 中贷款的平均金额是多少？",
-            "SELECT avg(amount) AS avg_loan_amount FROM bird_financial.loan;",
+            "使用 CTE 和 LAG 计算最近六个月净销售额及环比增长率。",
+            AW_LINES
+            + """
+            , monthly AS (
+                SELECT date_trunc('month', orderdate)::date AS month,
+                       sum(net_line) AS net_sales
+                FROM order_lines GROUP BY 1
+            ), growth AS (
+                SELECT month, net_sales,
+                       lag(net_sales) OVER (ORDER BY month) AS previous_sales,
+                       row_number() OVER (ORDER BY month DESC) AS rn
+                FROM monthly
+            )
+            SELECT month, net_sales, previous_sales,
+                   (net_sales - previous_sales) / NULLIF(previous_sales, 0) AS mom_growth
+            FROM growth WHERE rn <= 6 ORDER BY month DESC;
+            """,
         ),
         (
-            "BIRD financial 中按交易类型统计总金额。",
-            "SELECT type, sum(amount) AS total_amount FROM bird_financial.trans GROUP BY type;",
+            "使用 CTE 和窗口均值找出净销售额高于所属品类均值的产品 Top 5。",
+            AW_LINES
+            + """
+            , product_sales AS (
+                SELECT productid, product_name, category,
+                       sum(net_line) AS net_sales
+                FROM order_lines GROUP BY productid, product_name, category
+            ), benchmarked AS (
+                SELECT productid, product_name, category, net_sales,
+                       avg(net_sales) OVER (PARTITION BY category) AS category_avg
+                FROM product_sales
+            )
+            SELECT productid, product_name, category, net_sales, category_avg
+            FROM benchmarked WHERE net_sales > category_avg
+            ORDER BY net_sales DESC LIMIT 5;
+            """,
         ),
         (
-            "BIRD financial 中每个区的客户数量是多少？",
-            "SELECT district_id, count(*) AS client_count FROM bird_financial.client "
-            "GROUP BY district_id;",
+            "使用 CTE 按客户下单次数分层，统计各层客户数和平均下单次数。",
+            """
+            WITH customer_orders AS (
+                SELECT customerid, count(*) AS order_count
+                FROM sales.salesorderheader GROUP BY customerid
+            ), segmented AS (
+                SELECT customerid, order_count,
+                       CASE WHEN order_count >= 3 THEN '3+'
+                            WHEN order_count = 2 THEN '2'
+                            ELSE '1' END AS segment
+                FROM customer_orders
+            )
+            SELECT segment, count(*) AS customers, avg(order_count)::float AS avg_orders
+            FROM segmented GROUP BY segment ORDER BY segment;
+            """,
         ),
         (
-            "BIRD financial 中贷款获批比例是多少？",
-            "SELECT avg(CASE WHEN status = 'A' THEN 1.0 ELSE 0.0 END) AS approval_rate "
-            "FROM bird_financial.loan;",
+            "关联促销优惠表，使用 CTE 统计各促销活动净销售额并返回 Top 5。",
+            AW_LINES
+            + """
+            , offer_sales AS (
+                SELECT d.specialofferid, so.description,
+                       sum(d.net_line) AS net_sales,
+                       sum(d.gross_line - d.net_line) AS discount_amount
+                FROM order_lines d
+                JOIN sales.specialoffer so ON so.specialofferid = d.specialofferid
+                GROUP BY d.specialofferid, so.description
+            )
+            SELECT specialofferid, description, net_sales, discount_amount
+            FROM offer_sales ORDER BY net_sales DESC LIMIT 5;
+            """,
         ),
     ]
-    for index, (query, sql) in enumerate(bird_specs, start=len(cases) + 1):
+    for index, (query, sql) in enumerate(advanced_specs, start=len(cases) + 1):
         cases.append(
             GoldenCase(
                 case_id=f"SQL{index:03d}",
                 category="sql_only",
                 query=query,
                 expected_route="sql_only",
-                hitl_auto_choice={"action": "refuse", "reason": "BIRD financial 数据尚未装载"},
                 ground_truth_sql=sql,
-                ground_truth_metrics={"data_status": "not_loaded"},
-                expected_refusal=True,
             )
         )
     return cases
@@ -319,8 +390,16 @@ def sql_cases() -> list[GoldenCase]:
 
 def doc_cases() -> list[GoldenCase]:
     specs = [
-        ("调整后毛利率的管理调整口径如何计算？", 1, {"adjusted_margin": -0.3054}),
-        ("财务口径毛利率与调整后毛利率有什么区别？", 1, {"finance_margin": 0.2161}),
+        (
+            "调整后毛利率的管理调整口径如何计算，最新季度的调整后毛利率是多少？",
+            1,
+            {"adjusted_margin": -0.3054},
+        ),
+        (
+            "财务口径毛利率与调整后毛利率有什么区别，最新季度财务口径毛利率是多少？",
+            1,
+            {"finance_margin": 0.2161},
+        ),
         ("活跃客户的 30 天口径是什么？", 1, {"window_days": 30}),
         ("活跃客户的 90 天口径是什么？", 1, {"window_days": 90}),
         ("运费率有哪两种口径？", 1, {"freight_rate": 0.5215}),
@@ -346,7 +425,7 @@ def doc_cases() -> list[GoldenCase]:
             ground_truth_metrics=metrics,
             expected_doc_pages=[f"{MANUAL}:P{page}"],
         )
-        for index, (query, page, metrics) in enumerate(specs, start=1)
+        for index, (query, page, metrics) in enumerate(specs[:11], start=1)
     ]
     quarter_specs = [
         ("2024Q3", 5_336),
@@ -355,21 +434,91 @@ def doc_cases() -> list[GoldenCase]:
         ("2025Q2", 5_402),
     ]
     for quarter, orders in quarter_specs:
-        for query, page, metrics in (
-            (f"{quarter} 报告记录了多少订单？", 1, {"orders": orders}),
-            (f"{quarter} 报告的区域汇总表覆盖多少个区域？", 3, {"regions": 10}),
-        ):
-            index = len(cases) + 1
-            cases.append(
-                GoldenCase(
-                    case_id=f"DOC{index:03d}",
-                    category="doc_only",
-                    query=query,
-                    expected_route="rag_only",
-                    ground_truth_metrics=metrics,
-                    expected_doc_pages=[f"{QUARTER_DOCS[quarter]}:P{page}"],
-                )
+        index = len(cases) + 1
+        cases.append(
+            GoldenCase(
+                case_id=f"DOC{index:03d}",
+                category="doc_only",
+                query=f"{quarter} 报告记录了多少订单？",
+                expected_route="rag_only",
+                ground_truth_metrics={"orders": orders},
+                expected_doc_pages=[f"{QUARTER_DOCS[quarter]}:P1"],
             )
+        )
+    public_specs = [
+        (
+            "amazon",
+            "亚马逊 2024 年报中的合并净销售额是多少（百万美元）？",
+            36,
+            {"net_sales": 637959},
+        ),
+        (
+            "amazon",
+            "亚马逊 2024 年报中 AWS 分部的净销售额是多少（百万美元）？",
+            36,
+            {"aws_net_sales": 107556},
+        ),
+        (
+            "microsoft",
+            "微软 2024 财年的总收入是多少（百万美元）？",
+            31,
+            {"revenue": 245122},
+        ),
+        (
+            "microsoft",
+            "微软 2024 财年的营业利润是多少（百万美元）？",
+            31,
+            {"operating_income": 109433},
+        ),
+        (
+            "apple",
+            "苹果 2024 财年的总净销售额是多少（百万美元）？",
+            25,
+            {"net_sales": 391035},
+        ),
+        (
+            "apple",
+            "苹果 2024 财年服务业务的净销售额是多少（百万美元）？",
+            26,
+            {"services_net_sales": 96169},
+        ),
+        (
+            "nvidia",
+            "英伟达 2024 财年的总收入是多少（百万美元）？",
+            136,
+            {"revenue": 60922},
+        ),
+        (
+            "nvidia",
+            "英伟达 2024 财年的营业利润是多少（百万美元）？",
+            136,
+            {"operating_income": 32972},
+        ),
+        (
+            "tesla",
+            "特斯拉 2024 年的总营收是多少（百万美元）？",
+            52,
+            {"total_revenues": 97690},
+        ),
+        (
+            "coca_cola",
+            "可口可乐 2024 年的净经营收入是多少（百万美元）？",
+            64,
+            {"net_operating_revenues": 47061},
+        ),
+    ]
+    for company, query, page, metrics in public_specs:
+        index = len(cases) + 1
+        cases.append(
+            GoldenCase(
+                case_id=f"DOC{index:03d}",
+                category="doc_only",
+                query=query,
+                expected_route="rag_only",
+                ground_truth_metrics=metrics,
+                expected_doc_pages=[f"{PUBLIC_DOCS[company]}:P{page}"],
+            )
+        )
     return cases
 
 
@@ -426,7 +575,11 @@ def hybrid_cases() -> list[GoldenCase]:
                     category="hybrid_analysis",
                     query=(
                         f"先查阅口径手册确认{label}的定义，再计算 {quarter} 的{label}，"
-                        "并结合对应季度的区域复盘说明主要变化。"
+                        + (
+                            "并结合对应季度的区域复盘说明主要变化。"
+                            if quarter in QUARTER_DOCS
+                            else "并说明缺少该季度区域复盘时的数据覆盖限制。"
+                        )
                     ),
                     expected_route="hybrid_analysis",
                     hitl_auto_choice=choice,

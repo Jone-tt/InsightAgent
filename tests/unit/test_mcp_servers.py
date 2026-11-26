@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 import docker
 from packages.mcp_servers.client_manager import EXPECTED_TOOLS, MCPClientManager
@@ -80,6 +81,19 @@ def test_sql_safety_and_parquet_reference() -> None:
             assert small["ok"] is True
             assert small["artifact"]["row_count"] == 10
             assert len(small["artifact"]["preview"]) == 10
+
+            compacted = await manager.call_tool(
+                "execute_readonly_sql",
+                {
+                    "sql": "SELECT n FROM generate_series(1, 50) AS n",
+                    "thread_id": "mcp_test",
+                    "step_id": "rows50_zstd",
+                    "compact": True,
+                },
+            )
+            parquet_path = Path(compacted["artifact"]["path"])
+            compression = pq.ParquetFile(parquet_path).metadata.row_group(0).column(0).compression
+            assert compression == "ZSTD"
 
     asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
 

@@ -54,8 +54,14 @@ class Settings(DatabaseSettings):
         validation_alias="RERANK_PATH",
     )
     llm_timeout_seconds: float = Field(default=60.0, gt=0, validation_alias="LLM_TIMEOUT_SECONDS")
+    llm_small_timeout_seconds: float = Field(
+        default=20.0, gt=0, validation_alias="LLM_SMALL_TIMEOUT_SECONDS"
+    )
     llm_max_attempts: int = Field(default=4, ge=1, validation_alias="LLM_MAX_ATTEMPTS")
     ingest_concurrency: int = Field(default=4, ge=1, validation_alias="INGEST_CONCURRENCY")
+    data_coverage_max_year: int = Field(
+        default=2025, ge=2000, le=2100, validation_alias="DATA_COVERAGE_MAX_YEAR"
+    )
 
     workspace_root: Path = Field(default=Path("/tmp/agent_ws"), validation_alias="WORKSPACE_ROOT")
     workspace_ttl_seconds: int = Field(
@@ -65,7 +71,9 @@ class Settings(DatabaseSettings):
         default=300, ge=10, validation_alias="WORKSPACE_CLEANUP_INTERVAL_SECONDS"
     )
     sql_cost_limit: int = Field(default=1_000_000, ge=1, validation_alias="SQL_COST_LIMIT")
-    sql_max_result_rows: int = Field(default=20, ge=1, validation_alias="SQL_MAX_RESULT_ROWS")
+    sql_max_result_rows: int = Field(
+        default=20, ge=1, le=20, validation_alias="SQL_MAX_RESULT_ROWS"
+    )
 
     sandbox_image: str = Field(
         default="insight-agent-sandbox:latest", validation_alias="SANDBOX_IMAGE"

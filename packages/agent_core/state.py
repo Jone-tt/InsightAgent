@@ -4,9 +4,19 @@ from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
-RouteType = Literal["rag_only", "sql_only", "hybrid_analysis"]
+RouteType = Literal["rag_only", "sql_only", "hybrid_analysis", "refusal"]
 ToolType = Literal["doc", "sql", "sandbox"]
-TaskStatus = Literal["pending", "running", "completed", "skipped", "failed", "awaiting_hitl"]
+CorpusScope = Literal["internal", "public_report"]
+DocGroundingStatus = Literal["PENDING", "FOUND", "UNFOUND"]
+TaskStatus = Literal[
+    "pending",
+    "running",
+    "completed",
+    "skipped",
+    "failed",
+    "blocked_by_dependency",
+    "awaiting_hitl",
+]
 
 
 class SubTask(BaseModel):
@@ -16,6 +26,7 @@ class SubTask(BaseModel):
     description: str = Field(min_length=1, max_length=4000)
     tool_type: ToolType
     deps: list[str] = Field(default_factory=list)
+    corpus_scope: CorpusScope = "internal"
 
 
 class AmbiguousTerm(BaseModel):
@@ -34,6 +45,8 @@ class AblationConfig(BaseModel):
     enable_sandbox_reflection: bool = True
     enable_verifier: bool = True
     enable_model_routing: bool = True
+    enable_dag_parallel: bool = True
+    enable_parquet_compaction: bool = True
     review_mode: bool = False
     crag_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
 
@@ -57,10 +70,15 @@ def ordered_unique(left: list[Any] | None, right: list[Any] | None) -> list[Any]
 def merge_doc_evidences(
     left: list[dict[str, Any]] | None, right: list[dict[str, Any]] | None
 ) -> list[dict[str, Any]]:
-    merged: dict[tuple[str, int], dict[str, Any]] = {}
-    order: list[tuple[str, int]] = []
+    merged: dict[tuple[str, int, str, int], dict[str, Any]] = {}
+    order: list[tuple[str, int, str, int]] = []
     for item in (left or []) + (right or []):
-        key = (str(item.get("doc_id", "")), int(item.get("page_no", 0)))
+        key = (
+            str(item.get("task_id", "")),
+            str(item.get("doc_id", "")),
+            str(item.get("page_no", 0)),
+            int(item.get("chunk_id", 0)),
+        )
         if key not in merged:
             order.append(key)
         merged[key] = item
@@ -106,6 +124,17 @@ def merge_counters(left: dict[str, int] | None, right: dict[str, int] | None) ->
 
 def merge_mapping(left: dict[str, Any] | None, right: dict[str, Any] | None) -> dict[str, Any]:
     return {**(left or {}), **(right or {})}
+
+
+def merge_doc_grounding_status(
+    left: DocGroundingStatus | None, right: DocGroundingStatus | None
+) -> DocGroundingStatus:
+    priority = {"PENDING": 0, "FOUND": 1, "UNFOUND": 2}
+    return max(
+        (value for value in (left, right) if value is not None),
+        key=lambda value: priority[value],
+        default="PENDING",
+    )
 
 
 def merge_metric_definitions(
@@ -189,6 +218,7 @@ class AgentState(TypedDict, total=False):
     ambiguous_terms: list[dict[str, Any]]
     user_confirmed_plan: bool
     doc_evidences: Annotated[list[dict[str, Any]], merge_doc_evidences]
+    doc_grounding_status: Annotated[DocGroundingStatus, merge_doc_grounding_status]
     metric_definitions: Annotated[list[dict[str, Any]], merge_metric_definitions]
     linked_schema: Annotated[list[dict[str, Any]], merge_linked_schema]
     artifact_refs: Annotated[list[dict[str, Any]], merge_artifact_refs]
@@ -218,6 +248,7 @@ class WorkerInput(TypedDict, total=False):
     metric_definitions: list[dict[str, Any]]
     linked_schema: list[dict[str, Any]]
     artifact_refs: list[dict[str, Any]]
+    calc_results_json: list[dict[str, Any]]
     retry_counts: dict[str, int]
     error_fingerprints: dict[str, list[str]]
     ablation: dict[str, Any]
@@ -239,6 +270,7 @@ def initial_agent_state(
         ambiguous_terms=[],
         user_confirmed_plan=False,
         doc_evidences=[],
+        doc_grounding_status="PENDING",
         metric_definitions=[],
         linked_schema=[],
         artifact_refs=[],

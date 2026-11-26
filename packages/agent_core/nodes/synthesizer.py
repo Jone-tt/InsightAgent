@@ -35,6 +35,7 @@ def make_synthesize_node(services: NodeServices):
         evidences = [
             {
                 "doc_id": item.get("doc_id"),
+                "doc_title": item.get("doc_title"),
                 "page_no": item.get("page_no"),
                 "content": item.get("content_raw", "")[:1800],
             }
@@ -55,8 +56,14 @@ def make_synthesize_node(services: NodeServices):
         prompt = f"""Write a concise Chinese decision report.
 Use only the supplied evidence and calculations.
 Hard requirements:
-- Every business number in the report MUST be immediately followed by a ledger anchor like [M1].
+- When Metric ledger is non-empty, every business number MUST be immediately followed by
+  exactly one ledger anchor like [M1].
+- If Metric ledger is empty (including doc-only paths), never use [M_id] anchors;
+  cite document facts with [Doc#doc_id-Ppage] instead.
+- Never attach multiple anchors to one number (for example [M1][M2]).
+- Copy metric values and units from the ledger exactly; do not recompute or relabel them.
 - Every document claim MUST be immediately followed by [Doc#doc_id-Ppage].
+- Only cite doc_id/page_no pairs present in Document evidence; if it is empty, never emit [Doc#...].
 - Do not invent numbers, causes, or citations.
 - If evidence is insufficient, state the limitation.
 

@@ -45,7 +45,7 @@ CREATE INDEX IF NOT EXISTS doc_chunks_doc_id_idx
     ON agent_system.doc_chunks (doc_id);
 CREATE INDEX IF NOT EXISTS doc_chunks_fiscal_period_idx
     ON agent_system.doc_chunks (fiscal_period);
-CREATE INDEX IF NOT EXISTS doc_chunks_embedding_idx
+CREATE INDEX IF NOT EXISTS doc_chunks_embedding_hnsw_idx
     ON agent_system.doc_chunks USING hnsw (embedding vector_cosine_ops);
 
 CREATE TABLE IF NOT EXISTS agent_system.schema_catalog (
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS agent_system.schema_catalog (
     UNIQUE (schema_name, table_name)
 );
 
-CREATE INDEX IF NOT EXISTS schema_catalog_embedding_idx
+CREATE INDEX IF NOT EXISTS schema_catalog_embedding_hnsw_idx
     ON agent_system.schema_catalog USING hnsw (embedding vector_cosine_ops);
 
 REVOKE ALL ON SCHEMA agent_system FROM PUBLIC;

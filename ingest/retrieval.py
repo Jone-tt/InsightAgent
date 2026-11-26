@@ -25,6 +25,7 @@ class HybridSearchResult(BaseModel):
     doc_title: str
     doc_type: str
     fiscal_period: str
+    corpus_scope: str
     page_no: int
     section_title: str
     content_raw: str
@@ -50,8 +51,11 @@ async def hybrid_search(
     bm25_limit: int = 20,
     vector_limit: int = 20,
     rrf_k: int = 60,
+    corpus_scope: str | None = None,
     client: LLMClient | None = None,
 ) -> list[HybridSearchResult]:
+    if corpus_scope not in {None, "internal", "public_report"}:
+        raise ValueError("corpus_scope must be internal, public_report, or None")
     if not 1 <= top_n <= bm25_limit + vector_limit:
         raise ValueError("top_n must be between 1 and bm25_limit + vector_limit")
     load_custom_dictionary()
@@ -78,13 +82,15 @@ async def hybrid_search(
                         chunk.doc_title,
                         chunk.doc_type,
                         chunk.fiscal_period,
+                        CASE WHEN chunk.doc_type = 'annual_report'
+                             THEN 'public_report' ELSE 'internal' END AS corpus_scope,
                         chunk.page_no,
                         chunk.section_title,
                         chunk.content_raw,
                         chunk.content_with_context,
                         chunk.has_table
                     FROM agent_system.hybrid_search(
-                        %s, %s::vector, %s, %s, %s, %s, %s
+                        %s, %s::vector, %s, %s, %s, %s, %s, %s
                     ) AS found
                     JOIN agent_system.doc_chunks chunk ON chunk.id = found.chunk_id
                     ORDER BY found.rrf_score DESC, found.chunk_id
@@ -98,6 +104,7 @@ async def hybrid_search(
                         bm25_limit,
                         vector_limit,
                         rrf_k,
+                        corpus_scope,
                         top_n,
                     ),
                 )

@@ -5,7 +5,9 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
+import pyarrow.parquet as pq
 import requests
 from pydantic import BaseModel, Field, field_validator
 
@@ -42,42 +44,78 @@ class SandboxResult(BaseModel):
     metrics_path: str | None = None
     charts: list[str] = Field(default_factory=list)
     container_removed: bool = False
+    output_bytes: int = 0
+
+
+def _resource_limits(settings: Settings) -> dict[str, Any]:
+    return {
+        "nano_cpus": int(settings.sandbox_cpu_limit * 1_000_000_000),
+        "mem_limit": settings.sandbox_memory_limit,
+        "memswap_limit": settings.sandbox_memory_limit,
+        "pids_limit": settings.sandbox_pids_limit,
+    }
+
+
+def _output_size(output_dir: Path) -> int:
+    return sum(
+        path.stat().st_size
+        for path in output_dir.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    )
 
 
 def _prepare_workspace(params: RunPythonAnalysisInput) -> tuple[Path, Path, Path, Path]:
     settings = Settings()
     workspace = settings.workspace_root.resolve()
-    run_dir = workspace / params.thread_id / params.step_id
+    thread_root = (workspace / params.thread_id).resolve()
+    if not thread_root.is_relative_to(workspace):
+        raise ValueError("thread workspace escapes workspace root")
+    run_dir = thread_root / params.step_id
     input_dir = run_dir / "input"
     output_dir = run_dir / "output"
     if run_dir.exists():
         shutil.rmtree(run_dir)
     input_dir.mkdir(parents=True)
     output_dir.mkdir(parents=True)
-    os.chmod(input_dir, 0o777)
-    os.chmod(output_dir, 0o777)
+    if os.name != "nt":
+        try:
+            os.chown(output_dir, 65534, 65534)
+            os.chmod(output_dir, 0o700)
+        except PermissionError:
+            os.chmod(output_dir, 0o733)
 
+    seen_names: set[str] = set()
     for artifact in params.input_artifacts:
         source = Path(artifact).resolve()
         if (
-            not source.is_relative_to(workspace)
+            not source.is_relative_to(thread_root)
             or source.suffix != ".parquet"
             or not source.is_file()
+            or source.stat().st_size == 0
         ):
-            raise ValueError(f"artifact is outside workspace or not a Parquet file: {artifact}")
+            raise ValueError(
+                f"artifact is outside current thread, empty, or not a Parquet file: {artifact}"
+            )
+        if pq.ParquetFile(source).metadata.num_rows == 0:
+            raise ValueError(f"artifact has no rows: {artifact}")
+        if source.name in seen_names:
+            raise ValueError(f"duplicate artifact basename: {source.name}")
+        seen_names.add(source.name)
         destination = input_dir / source.name
         try:
             os.link(source, destination)
         except OSError:
             shutil.copy2(source, destination)
-        os.chmod(destination, 0o644)
+        if os.name != "nt":
+            os.chmod(destination, 0o644)
     script_path = run_dir / "script.py"
     runtime = RUNTIME_PATH.read_text(encoding="utf-8")
     script_path.write_text(
         runtime + "\n\n# User analysis code\n" + params.code + "\n\n_flush_metrics()\n",
         encoding="utf-8",
     )
-    os.chmod(script_path, 0o644)
+    if os.name != "nt":
+        os.chmod(script_path, 0o644)
     return input_dir, output_dir, script_path, run_dir
 
 
@@ -106,10 +144,7 @@ async def run_python_analysis(
             user="65534:65534",
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
-            nano_cpus=1_000_000_000,
-            mem_limit="512m",
-            memswap_limit="512m",
-            pids_limit=64,
+            **_resource_limits(settings),
             volumes={
                 str(input_dir): {"bind": "/work/input", "mode": "ro"},
                 str(script_path): {"bind": "/work/script.py", "mode": "ro"},
@@ -158,6 +193,14 @@ async def run_python_analysis(
             if isinstance(stderr_logs, bytes)
             else str(stderr_logs)
         )
+        output_bytes = _output_size(output_dir)
+        if output_bytes > settings.sandbox_output_limit_bytes:
+            shutil.rmtree(output_dir)
+            output_dir.mkdir(parents=True)
+            raise RuntimeError(
+                "sandbox output limit exceeded: "
+                f"{output_bytes} > {settings.sandbox_output_limit_bytes} bytes"
+            )
         metrics_path = output_dir / "metrics.json"
         charts = sorted(str(path) for path in output_dir.glob("chart_*.png"))
         result = SandboxResult(
@@ -171,6 +214,7 @@ async def run_python_analysis(
             else normalize_error_fingerprint(stderr, timed_out=timed_out),
             metrics_path=str(metrics_path) if metrics_path.is_file() else None,
             charts=charts,
+            output_bytes=output_bytes,
         )
     except Exception as exc:
         result = SandboxResult(

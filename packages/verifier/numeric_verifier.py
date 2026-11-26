@@ -14,6 +14,8 @@ MEASURE = (
     r"[Rr][Mm][Bb]|[Uu][Ss][Dd]|[Cc][Nn][Yy])?"
 )
 ANCHOR_TAG_RE = re.compile(r"\[(M\d+)\]")
+DOC_CITATION_RE = re.compile(r"\[Doc#([A-Za-z0-9_-]+)-P(\d+)\]")
+INTERNAL_DOC_MARKERS = ("口径手册", "区域经营复盘", "集团经营指标", "异常事件纪要")
 ANCHORED_NUMBER_RE = re.compile(
     rf"(?P<number>{NUMBER})\s*(?P<mult>{MULTIPLIER})\s*(?P<measure>{MEASURE})\s*"
     r"\[(?P<metric>M\d+)\]"
@@ -62,6 +64,8 @@ POSITIVE_WORDS = (
 CHANGE_WORDS = NEGATIVE_WORDS + POSITIVE_WORDS + ("暴增", "激增")
 WHITELIST_PATTERNS = (
     re.compile(r"(?:19|20)\d{2}\s*年"),
+    re.compile(r"\b20\d{2}\s*Q[1-4]\b", re.IGNORECASE),
+    re.compile(r"\b20\d{2}\s*年\s*Q?[1-4]\b", re.IGNORECASE),
     re.compile(r"Q[1-4]"),
     re.compile(r"第\s*[一二三四1-4]\s*季度"),
     re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"),
@@ -70,7 +74,31 @@ WHITELIST_PATTERNS = (
     re.compile(r"Top\s*\d+", re.IGNORECASE),
     re.compile(r"步骤\s*\d+"),
     re.compile(r"\[(?:Doc|SQL)#[^\]]+\]", re.IGNORECASE),
-    re.compile(r"(?:共\s*)?\d+\s*(?:个)?(?:维度|指标|字段|表|页|项|条|次|份)"),
+    re.compile(r"(?:共\s*)?\d+\s*(?:个)?(?:维度|指标|字段|表|页|项|次|份)"),
+    re.compile(r"(?:[=×÷*]\s*)\d+(?:\.\d+)?\s*%"),
+    re.compile(r"(?:[A-Za-z]:\\|/)[^\s\)\]]+"),
+    re.compile(r"https?://[^\s\)\]]+", re.IGNORECASE),
+)
+BUSINESS_STAT_WORDS = (
+    "销售额",
+    "利润",
+    "订单",
+    "占比",
+    "均值",
+    "平均",
+    "收入",
+    "成本",
+    "运费",
+    "数量",
+    "客户",
+    "revenue",
+    "sales",
+    "profit",
+    "order",
+    "count",
+    "average",
+    "mean",
+    "ratio",
 )
 
 
@@ -208,7 +236,7 @@ class NumericVerifier:
     def __init__(
         self,
         metrics_ledger: Sequence[MetricRecord | Mapping[str, Any]] | Mapping[str, MetricRecord],
-        doc_evidences: Sequence[str] | Mapping[str, str] | None = None,
+        doc_evidences: Sequence[str | Mapping[str, Any]] | Mapping[str, Any] | None = None,
     ) -> None:
         if isinstance(metrics_ledger, Mapping):
             records = [
@@ -225,10 +253,23 @@ class NumericVerifier:
             if record.id in self.metrics:
                 raise ValueError(f"duplicate metric id: {record.id}")
             self.metrics[record.id] = record
+        self.doc_records: list[dict[str, Any]] = []
+        evidence_texts: list[str] = []
         if isinstance(doc_evidences, Mapping):
-            evidence_texts = [str(value) for value in doc_evidences.values()]
+            items: list[Any] = (
+                [doc_evidences]
+                if "doc_id" in doc_evidences or "content_raw" in doc_evidences
+                else list(doc_evidences.values())
+            )
         else:
-            evidence_texts = [str(value) for value in (doc_evidences or [])]
+            items = list(doc_evidences or [])
+        for item in items:
+            if isinstance(item, Mapping):
+                record = dict(item)
+                self.doc_records.append(record)
+                evidence_texts.append(str(record.get("content_raw", record.get("content", ""))))
+            else:
+                evidence_texts.append(str(item))
         self.doc_evidences = evidence_texts
         self.evidence_numbers = _evidence_numbers(evidence_texts)
 
@@ -245,6 +286,43 @@ class NumericVerifier:
             suggestion="Remove the anchor or record the metric before verification.",
         )
 
+    @staticmethod
+    def _requires_polarity_check(claim: NumberClaim, truth: MetricRecord, draft: str) -> bool:
+        explicit_sign = claim.raw.startswith(("+", "-", "−"))
+        metric_name = truth.metric.lower()
+        change_metric = any(
+            token in metric_name
+            for token in (
+                "change",
+                "growth",
+                "mom",
+                "yoy",
+                "环比",
+                "同比",
+                "变化",
+                "变动",
+                "增长",
+                "下降",
+            )
+        )
+        context = draft[max(0, claim.start - 16) : claim.start]
+        change_context = any(
+            token in context
+            for token in (
+                "环比",
+                "同比",
+                "增长",
+                "下降",
+                "上升",
+                "变化",
+                "变动",
+                "改善",
+                "收窄",
+                "扩大",
+            )
+        )
+        return explicit_sign or truth.unit == "pct_point" or change_metric or change_context
+
     def _check_anchor(
         self,
         draft: str,
@@ -259,7 +337,7 @@ class NumericVerifier:
         epsilon = (0.5 * 10 ** (-claim.decimals) + 1e-9) * (scale or 1.0)
         value_ok = scale is not None and abs(abs(claimed_normalized) - abs(truth.value)) <= epsilon
         polarity_mismatch = False
-        if truth.value != 0:
+        if truth.value != 0 and self._requires_polarity_check(claim, truth, draft):
             claimed_polarity = _polarity(claim, draft)
             polarity_mismatch = claimed_polarity != 0 and claimed_polarity != _truth_sign(
                 truth.value
@@ -305,6 +383,14 @@ class NumericVerifier:
                 return True
         return False
 
+    @staticmethod
+    def _is_big_business_stat(claim: NumberClaim, masked: str) -> bool:
+        digits = claim.raw.replace(",", "").replace("−", "").lstrip("+-").split(".", 1)[0]
+        if len(digits) < 3:
+            return False
+        context = masked[max(0, claim.start - 16) : claim.end + 16].lower()
+        return any(word in context for word in BUSINESS_STAT_WORDS)
+
     def _audit_bare_numbers(self, draft: str, masked: str) -> list[MismatchDetail]:
         mismatches: list[MismatchDetail] = []
         for match in BARE_NUMBER_RE.finditer(masked):
@@ -312,7 +398,11 @@ class NumericVerifier:
             before = masked[max(0, claim.start - 8) : claim.start]
             has_unit = bool(claim.multiplier or claim.measure)
             has_change_word = any(word in before for word in CHANGE_WORDS)
-            if not has_unit and not has_change_word:
+            if (
+                not has_unit
+                and not has_change_word
+                and not self._is_big_business_stat(claim, masked)
+            ):
                 continue
             if self._bare_number_grounded(claim):
                 continue
@@ -327,6 +417,43 @@ class NumericVerifier:
                     suggestion="Add a metric anchor or cite evidence containing this number.",
                 )
             )
+        return mismatches
+
+    def _citation_mismatches(self, draft: str) -> list[MismatchDetail]:
+        allowed = {
+            (str(record.get("doc_id", "")), int(record.get("page_no", 0)))
+            for record in self.doc_records
+            if record.get("doc_id") is not None and record.get("page_no") is not None
+        }
+        mismatches: list[MismatchDetail] = []
+        for match in DOC_CITATION_RE.finditer(draft):
+            citation = (match.group(1), int(match.group(2)))
+            if citation in allowed:
+                continue
+            mismatches.append(
+                MismatchDetail(
+                    claim_snippet=match.group(0),
+                    error_type="UNKNOWN_DOC_CITATION",
+                    expected_display="doc_id and page_no must exist in CRAG-approved evidence",
+                    suggestion=(
+                        "Remove the citation or retrieve and approve the cited document page."
+                    ),
+                )
+            )
+        titles = " ".join(str(record.get("doc_title", "")) for record in self.doc_records)
+        for marker in INTERNAL_DOC_MARKERS:
+            if marker in draft and marker not in titles:
+                mismatches.append(
+                    MismatchDetail(
+                        claim_snippet=marker,
+                        error_type="MISSING_INTERNAL_DOC",
+                        expected_display=f"evidence must include a document titled with {marker}",
+                        suggestion=(
+                            "Retrieve the named internal document or remove the unsupported claim."
+                        ),
+                    )
+                )
+                break
         return mismatches
 
     def verify(self, draft: str) -> VerificationResult:
@@ -355,6 +482,7 @@ class NumericVerifier:
         mask_spans = anchored_spans + [tag.span() for tag in anchor_tags] + _whitelist_spans(draft)
         masked = _mask(draft, mask_spans)
         mismatches.extend(self._audit_bare_numbers(draft, masked))
+        mismatches.extend(self._citation_mismatches(draft))
         mismatches.sort(
             key=lambda item: (item.claim_snippet, item.error_type, item.metric_id or "")
         )
@@ -368,6 +496,6 @@ class NumericVerifier:
 def verify_numeric_claims(
     draft: str,
     metrics_ledger: Sequence[MetricRecord | Mapping[str, Any]] | Mapping[str, MetricRecord],
-    doc_evidences: Sequence[str] | Mapping[str, str] | None = None,
+    doc_evidences: Sequence[str | Mapping[str, Any]] | Mapping[str, Any] | None = None,
 ) -> VerificationResult:
     return NumericVerifier(metrics_ledger, doc_evidences).verify(draft)

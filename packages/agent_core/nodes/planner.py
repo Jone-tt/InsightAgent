@@ -13,6 +13,33 @@ class PlannerOutput(BaseModel):
     ambiguous_terms: list[AmbiguousTerm] = Field(default_factory=list)
 
 
+PUBLIC_REPORT_MARKERS = (
+    "微软",
+    "苹果",
+    "英伟达",
+    "亚马逊",
+    "特斯拉",
+    "可口可乐",
+    "microsoft",
+    "apple",
+    "nvidia",
+    "amazon",
+    "tesla",
+    "coca-cola",
+    "上市公司",
+    "外部对标",
+    "行业对标",
+    "年报",
+)
+
+
+def infer_corpus_scope(text: str) -> str:
+    normalized = text.lower()
+    if any(marker in normalized for marker in PUBLIC_REPORT_MARKERS):
+        return "public_report"
+    return "internal"
+
+
 def topological_sort(tasks: list[SubTask]) -> list[SubTask]:
     by_id = {task.id: task for task in tasks}
     if len(by_id) != len(tasks):
@@ -65,7 +92,12 @@ Question: {state["user_query"]}
         output = PlannerOutput.model_validate(
             parse_json_object(await services.llm.chat_large(prompt, max_tokens=1200))
         )
-        tasks, repaired = repair_plan(output.tasks)
+        scope = infer_corpus_scope(state["user_query"])
+        tasks = [
+            task.model_copy(update={"corpus_scope": scope}) if task.tool_type == "doc" else task
+            for task in output.tasks
+        ]
+        tasks, repaired = repair_plan(tasks)
         return {
             "plan": [task.model_dump() for task in tasks],
             "plan_repaired": repaired,

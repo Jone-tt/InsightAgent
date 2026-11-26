@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 from psycopg.rows import dict_row
@@ -17,13 +17,16 @@ class SearchDocsInput(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     doc_type: str | None = Field(default=None, max_length=64)
     fiscal_period: str | None = Field(default=None, max_length=32)
+    corpus_scope: Literal["internal", "public_report"] | None = None
     top_k: int = Field(default=5, ge=1, le=20)
 
 
 class DocSearchHit(BaseModel):
+    chunk_id: int
     doc_id: str
     doc_title: str
     page_no: int
+    corpus_scope: Literal["internal", "public_report"]
     score: float
     content_raw: str
     has_table: bool
@@ -31,6 +34,8 @@ class DocSearchHit(BaseModel):
 
 class SearchDocsResult(BaseModel):
     results: list[DocSearchHit]
+    rerank_used: bool = True
+    rerank_error: str | None = None
 
 
 class GetDocPageInput(BaseModel):
@@ -79,12 +84,14 @@ async def search_docs(params: SearchDocsInput) -> SearchDocsResult:
                         chunk.id,
                         chunk.doc_id,
                         chunk.doc_title,
+                        chunk.doc_type,
                         chunk.page_no,
                         chunk.content_raw,
                         chunk.content_with_context,
-                        chunk.has_table
+                        chunk.has_table,
+                        found.rrf_score
                     FROM agent_system.hybrid_search(
-                        %s, %s::vector, %s, %s, 20, 20, 60
+                        %s, %s::vector, %s, %s, 20, 20, 60, %s
                     ) AS found
                     JOIN agent_system.doc_chunks chunk ON chunk.id = found.chunk_id
                     ORDER BY found.rrf_score DESC, found.chunk_id
@@ -95,21 +102,50 @@ async def search_docs(params: SearchDocsInput) -> SearchDocsResult:
                         vector_literal(embedding),
                         params.doc_type,
                         params.fiscal_period,
+                        params.corpus_scope,
                     ),
                 )
                 candidates = await cursor.fetchall()
         if not candidates:
             return SearchDocsResult(results=[])
-        reranked = await client.rerank(
-            params.query,
-            [row["content_with_context"] for row in candidates],
-            top_n=min(params.top_k, len(candidates)),
-        )
+        try:
+            reranked = await client.rerank(
+                params.query,
+                [row["content_with_context"] for row in candidates],
+                top_n=min(params.top_k, len(candidates)),
+            )
+        except Exception as exc:
+            hits = [
+                DocSearchHit(
+                    chunk_id=row["id"],
+                    doc_id=row["doc_id"],
+                    doc_title=row["doc_title"],
+                    page_no=row["page_no"],
+                    corpus_scope=(
+                        "public_report" if row["doc_type"] == "annual_report" else "internal"
+                    ),
+                    score=float(row["rrf_score"]),
+                    content_raw=row["content_raw"],
+                    has_table=row["has_table"],
+                )
+                for row in candidates[: params.top_k]
+            ]
+            return SearchDocsResult(
+                results=hits,
+                rerank_used=False,
+                rerank_error=type(exc).__name__,
+            )
         hits = [
             DocSearchHit(
+                chunk_id=candidates[item.index]["id"],
                 doc_id=candidates[item.index]["doc_id"],
                 doc_title=candidates[item.index]["doc_title"],
                 page_no=candidates[item.index]["page_no"],
+                corpus_scope=(
+                    "public_report"
+                    if candidates[item.index]["doc_type"] == "annual_report"
+                    else "internal"
+                ),
                 score=item.relevance_score,
                 content_raw=candidates[item.index]["content_raw"],
                 has_table=candidates[item.index]["has_table"],

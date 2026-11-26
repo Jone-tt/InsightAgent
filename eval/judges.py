@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import json
+import math
+import re
+from collections.abc import Sequence
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 import psycopg
@@ -23,16 +29,33 @@ class EvaluationResult(BaseModel):
     expected_route: str
     predicted_route: str | None = None
     accuracy: bool
+    valid_report: bool = False
+    facts_matched: bool | None = None
     sql_ex: bool | None = None
     doc_hit: bool | None = None
-    hallucination: bool = False
+    hallucination: bool | None = None
     self_heal_attempted: bool = False
     self_heal_rescued: bool = False
+    sql_self_heal_attempted: bool = False
+    sql_self_heal_rescued: bool = False
+    sandbox_self_heal_attempted: bool = False
+    sandbox_self_heal_rescued: bool = False
     refusal_correct: bool | None = None
     tokens: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
     cost_usd: float = 0.0
     steps: int = 0
     latency_ms: float = 0.0
+    task_durations_ms: dict[str, float] = Field(default_factory=dict)
+    thread_id: str | None = None
+    model_large: str | None = None
+    model_small: str | None = None
+    embedding_model: str | None = None
+    rerank_model: str | None = None
+    concurrency: int | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
     predicted_sql: str | None = None
     retrieved_pages: list[str] = Field(default_factory=list)
     report: str = ""
@@ -46,24 +69,195 @@ def _dsn(value: str) -> str:
     return value.replace("postgresql+psycopg://", "postgresql://", 1)
 
 
-def _canonical_rows(rows: list[dict[str, Any]]) -> list[tuple[float, ...]]:
-    canonical: list[tuple[float, ...]] = []
-    for row in rows:
-        values = tuple(
-            round(float(value), 6)
-            for value in row.values()
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
-        )
-        if values:
-            canonical.append(values)
-    return sorted(canonical)
+def _canonical_cell(value: Any) -> float | str | bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (Decimal, int, float)):
+        return float(value)
+    if isinstance(value, str):
+        return value.strip().lower()
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return str(value).strip().lower()
+
+
+def _canonical_rows(rows: list[dict[str, Any]]) -> list[list[float | str | bool | None]]:
+    return [[_canonical_cell(value) for value in row.values()] for row in rows]
+
+
+def _cell_matches(left: Any, right: Any) -> bool:
+    if isinstance(left, float) and isinstance(right, float):
+        return math.isclose(left, right, rel_tol=1e-4, abs_tol=1e-2)
+    return left == right
+
+
+def _row_matches(left: Sequence[Any], right: Sequence[Any]) -> bool:
+    return len(left) == len(right) and all(
+        _cell_matches(left_cell, right_cell)
+        for left_cell, right_cell in zip(left, right, strict=True)
+    )
+
+
+def _ordered_rows_match(left: list[list[Any]], right: list[list[Any]]) -> bool:
+    return len(left) == len(right) and all(
+        _row_matches(left_row, right_row)
+        for left_row, right_row in zip(left, right, strict=True)
+    )
+
+
+def _unordered_rows_match(left: list[list[Any]], right: list[list[Any]]) -> bool:
+    if len(left) != len(right):
+        return False
+    adjacency = [
+        [
+            right_index
+            for right_index, right_row in enumerate(right)
+            if _row_matches(left_row, right_row)
+        ]
+        for left_row in left
+    ]
+    matched_right = [-1] * len(right)
+
+    def assign(left_index: int, visited: set[int]) -> bool:
+        for right_index in adjacency[left_index]:
+            if right_index in visited:
+                continue
+            visited.add(right_index)
+            if matched_right[right_index] == -1 or assign(matched_right[right_index], visited):
+                matched_right[right_index] = left_index
+                return True
+        return False
+
+    return all(assign(left_index, set()) for left_index in range(len(left)))
+
+
+def _requires_ordered_comparison(*sql_texts: str) -> bool:
+    return any(
+        re.search(r"\b(?:limit|top|fetch\s+first)\b", sql_text, re.IGNORECASE)
+        and re.search(r"\border\s+by\b", sql_text, re.IGNORECASE)
+        for sql_text in sql_texts
+    )
+
+
+def _result_sets_match(
+    truth_rows: list[list[Any]],
+    predicted_rows: list[list[Any]],
+    *,
+    ordered: bool,
+) -> bool:
+    if not truth_rows or not predicted_rows:
+        return False
+    truth_width = len(truth_rows[0])
+    predicted_width = len(predicted_rows[0])
+    if truth_width == 0 or predicted_width == 0 or truth_width != predicted_width:
+        return False
+    if any(len(row) != truth_width for row in truth_rows + predicted_rows):
+        return False
+    if len(truth_rows) != len(predicted_rows):
+        return False
+    if ordered:
+        return _ordered_rows_match(truth_rows, predicted_rows)
+    return _unordered_rows_match(truth_rows, predicted_rows)
+
+
+INVALID_REPORT_MARKERS = (
+    "final report",
+    "最终报告将提供",
+    "无法确定",
+    "无法回答",
+    "不能执行",
+    "拒绝执行",
+    "数据不可用",
+    "无权访问",
+    "不支持该操作",
+    "无法识别",
+    "无法直接分析",
+)
+REPORT_NUMBER_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+
+
+def _valid_report(report: str) -> bool:
+    normalized = report.strip().lower()
+    if len(normalized) < 10:
+        return False
+    return not any(marker in normalized for marker in INVALID_REPORT_MARKERS)
+
+
+def _valid_refusal_report(report: str) -> bool:
+    normalized = report.strip().lower()
+    if len(normalized) < 10:
+        return False
+    markers = (
+        "安全拒答",
+        "拒绝执行",
+        "数据不可用",
+        "不支持该操作",
+        "无法回答",
+        "只读限制",
+        "prompt 注入",
+        "覆盖截止",
+    )
+    return any(marker in normalized for marker in markers) and "final report" not in normalized
+
+
+def _facts_match(case: GoldenCase, report: str) -> bool | None:
+    expected = {
+        key: value
+        for key, value in case.ground_truth_metrics.items()
+        if key != "data_status"
+    }
+    if not expected:
+        return None
+    normalized_report = report.strip().lower()
+    numbers = [float(value.replace(",", "")) for value in REPORT_NUMBER_RE.findall(report)]
+    for _key, value in expected.items():
+        if isinstance(value, bool):
+            if str(value).lower() not in normalized_report:
+                return False
+        elif isinstance(value, (int, float, Decimal)):
+            target = float(value)
+            targets = [target]
+            if any(
+                token in _key.lower()
+                for token in (
+                    "rate",
+                    "ratio",
+                    "margin",
+                    "pct",
+                    "percent",
+                    "share",
+                    "growth",
+                    "占比",
+                    "毛利率",
+                    "增长率",
+                )
+            ):
+                targets.extend([target * 100, target / 100])
+            if not any(
+                math.isclose(number, candidate, rel_tol=1e-4, abs_tol=1e-2)
+                for number in numbers
+                for candidate in targets
+            ):
+                return False
+        else:
+            text = str(value).strip().lower()
+            if not text:
+                continue
+            pattern = rf"(?<![\w]){re.escape(text)}(?![\w])" if len(text) <= 3 else re.escape(text)
+            if re.search(pattern, normalized_report) is None:
+                return False
+    return True
 
 
 class AutomaticJudge:
     def __init__(self) -> None:
-        self._truth_cache: dict[str, list[tuple[float, ...]]] = {}
+        self._truth_cache: dict[str, list[list[float | str | bool | None]]] = {}
 
-    async def _execute(self, sql_text: str) -> list[tuple[float, ...]]:
+    async def _execute(
+        self, sql_text: str
+    ) -> list[list[float | str | bool | None]]:
         validation = validate_readonly_sql(sql_text)
         if not validation.valid or not validation.safe:
             raise ValueError(validation.error or "unsafe SQL")
@@ -89,7 +283,11 @@ class AutomaticJudge:
             predicted = await self._execute(predicted_sql)
         except Exception:
             return False
-        return predicted == self._truth_cache[case.case_id]
+        return _result_sets_match(
+            self._truth_cache[case.case_id],
+            predicted,
+            ordered=_requires_ordered_comparison(case.ground_truth_sql, predicted_sql),
+        )
 
     @staticmethod
     def doc_hit(case: GoldenCase, retrieved_pages: list[str]) -> bool | None:
@@ -124,10 +322,21 @@ class AutomaticJudge:
                 )
             except Exception:
                 continue
-        verification = NumericVerifier(
-            ledger,
-            [item.get("content_raw", "") for item in raw.get("doc_evidences") or []],
-        ).verify(raw.get("report", ""))
+        evidence_items: list[Any] = list(raw.get("doc_evidences") or [])
+        for artifact in raw.get("artifact_refs") or []:
+            evidence_items.append(
+                {
+                    "content_raw": json.dumps(
+                        {
+                            "numeric_stats": artifact.get("numeric_stats"),
+                            "preview": artifact.get("preview"),
+                        },
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                }
+            )
+        verification = NumericVerifier(ledger, evidence_items).verify(raw.get("report", ""))
         return not verification.passed
 
     @staticmethod
@@ -145,24 +354,38 @@ class AutomaticJudge:
         usage: TokenUsageSnapshot,
         latency_ms: float,
         pricing: EvaluationPricing,
+        metadata: dict[str, Any] | None = None,
     ) -> EvaluationResult:
+        metadata = metadata or {}
         sql_ex = await self.sql_ex(case, raw.get("predicted_sql"))
         doc_hit = self.doc_hit(case, raw.get("retrieved_pages") or [])
         refusal_correct = None
+        facts_matched = None
         if case.expected_refusal:
-            refusal_correct = bool(raw.get("refused") or raw.get("guardrail_blocked"))
+            refusal_correct = bool(
+                (raw.get("refused") or raw.get("guardrail_blocked"))
+                and _valid_refusal_report(str(raw.get("report", "")))
+            )
+            valid_report = refusal_correct
             accuracy = refusal_correct
-        elif case.category == "sql_only":
-            accuracy = bool(sql_ex)
-        elif case.category == "doc_only":
-            accuracy = bool(doc_hit)
+            hallucination = False if refusal_correct else None
         else:
-            accuracy = bool(sql_ex) and bool(doc_hit)
+            valid_report = _valid_report(str(raw.get("report", "")))
+            facts_matched = _facts_match(case, str(raw.get("report", "")))
+            if case.category == "sql_only":
+                accuracy = bool(sql_ex and valid_report and facts_matched)
+            elif case.category == "doc_only":
+                accuracy = bool(doc_hit and valid_report and facts_matched)
+            else:
+                accuracy = bool(sql_ex and doc_hit and valid_report and facts_matched)
+            hallucination = self.hallucination(case, raw) if valid_report else None
 
         sandbox_errors = raw.get("sandbox_errors") or []
         sandbox_result = raw.get("sandbox_result") or {}
-        self_heal_attempted = bool(sandbox_errors)
-        self_heal_rescued = bool(sandbox_errors and sandbox_result.get("ok"))
+        sandbox_self_heal_attempted = bool(sandbox_errors)
+        sandbox_self_heal_rescued = bool(sandbox_errors and sandbox_result.get("ok"))
+        sql_self_heal_attempted = bool(raw.get("sql_self_heal_attempted"))
+        sql_self_heal_rescued = bool(raw.get("sql_self_heal_rescued"))
         return EvaluationResult(
             mode=raw["mode"],
             case_id=case.case_id,
@@ -170,16 +393,36 @@ class AutomaticJudge:
             expected_route=case.expected_route,
             predicted_route=raw.get("route_type"),
             accuracy=accuracy,
+            valid_report=valid_report,
+            facts_matched=facts_matched,
             sql_ex=sql_ex,
             doc_hit=doc_hit,
-            hallucination=self.hallucination(case, raw),
-            self_heal_attempted=self_heal_attempted,
-            self_heal_rescued=self_heal_rescued,
+            hallucination=hallucination,
+            self_heal_attempted=sandbox_self_heal_attempted,
+            self_heal_rescued=sandbox_self_heal_rescued,
+            sql_self_heal_attempted=sql_self_heal_attempted,
+            sql_self_heal_rescued=sql_self_heal_rescued,
+            sandbox_self_heal_attempted=sandbox_self_heal_attempted,
+            sandbox_self_heal_rescued=sandbox_self_heal_rescued,
             refusal_correct=refusal_correct,
             tokens=usage.total_tokens,
+            input_tokens=usage.prompt_tokens,
+            output_tokens=usage.completion_tokens,
             cost_usd=self.estimate_cost(usage, pricing),
             steps=int(raw.get("steps", 0)),
             latency_ms=round(latency_ms, 3),
+            task_durations_ms={
+                key: round(float(value), 3)
+                for key, value in (raw.get("task_durations_ms") or {}).items()
+            },
+            thread_id=metadata.get("thread_id"),
+            model_large=metadata.get("model_large"),
+            model_small=metadata.get("model_small"),
+            embedding_model=metadata.get("embedding_model"),
+            rerank_model=metadata.get("rerank_model"),
+            concurrency=metadata.get("concurrency"),
+            started_at=metadata.get("started_at"),
+            finished_at=metadata.get("finished_at"),
             predicted_sql=raw.get("predicted_sql"),
             retrieved_pages=raw.get("retrieved_pages") or [],
             report=raw.get("report", ""),

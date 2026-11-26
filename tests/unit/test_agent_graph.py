@@ -10,6 +10,7 @@ from langgraph.types import Command
 
 from packages.agent_core.graph import build_agent_graph, graph_config, postgres_checkpointer
 from packages.agent_core.nodes.planner import SubTask, repair_plan
+from packages.agent_core.nodes.synthesizer import make_synthesize_node
 from packages.agent_core.runtime import NodeServices
 from packages.agent_core.state import (
     AblationConfig,
@@ -41,12 +42,14 @@ class FakeLLM:
         self.small_calls.append(prompt)
         if "Classify the user question" in prompt:
             return json.dumps({"route_type": self.route, "reason": "test"})
-        if "Score document relevance" in prompt:
+        if "Rate each document's relevance" in prompt:
             return json.dumps({"scores": [1.0]})
         if "Rewrite this query" in prompt:
             return json.dumps({"query": "rewritten query"})
         if "Extract explicit business metric definitions" in prompt:
             return json.dumps({"definitions": []})
+        if "Write a concise Chinese decision report" in prompt:
+            return self.synth_report
         return "{}"
 
     async def chat_large(self, prompt: str, **kwargs: Any) -> str:
@@ -177,6 +180,33 @@ def make_services(
     return NodeServices(llm=llm, mcp=mcp, ablation=ablation or AblationConfig())
 
 
+def test_synthesizer_always_uses_large_model_for_doc_only() -> None:
+    async def run() -> None:
+        llm = FakeLLM(synth_report="根据口径手册，答案为 -30.54%。")
+        node = make_synthesize_node(NodeServices(llm=llm, mcp=None))
+        result = await node(
+            {
+                "user_query": "调整后毛利率是多少？",
+                "doc_evidences": [
+                    {
+                        "doc_id": "doc-1",
+                        "doc_title": "集团经营指标口径手册",
+                        "page_no": 1,
+                        "content_raw": "调整后毛利率为 -30.54%。",
+                    }
+                ],
+                "calc_results_json": [],
+                "artifact_refs": [],
+                "chart_paths": [],
+            }
+        )
+        assert result["draft_report"].startswith("根据口径手册")
+        assert len(llm.large_calls) == 1
+        assert llm.small_calls == []
+
+    asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
+
+
 def test_router_rag_only_short_path_skips_sql_and_sandbox(tmp_path: Path) -> None:
     async def run() -> None:
         llm = FakeLLM(route="rag_only")
@@ -259,6 +289,8 @@ def test_hitl_checkpoint_survives_graph_rebuild(tmp_path: Path) -> None:
 
 def test_sandbox_self_heals_then_succeeds(tmp_path: Path) -> None:
     tasks = [{"id": "a1", "description": "分析销售", "tool_type": "sandbox", "deps": []}]
+    artifact_path = tmp_path / "input.parquet"
+    pd.DataFrame({"value": [1]}).to_parquet(artifact_path)
 
     async def run() -> None:
         llm = FakeLLM(tasks=tasks)
@@ -274,10 +306,11 @@ def test_sandbox_self_heals_then_succeeds(tmp_path: Path) -> None:
             ],
         )
         graph = build_agent_graph(make_services(llm, mcp), checkpointer=InMemorySaver())
-        result = await graph.ainvoke(
-            initial_agent_state("heal-test", "分析销售"),
-            config=graph_config("heal-test"),
-        )
+        state = initial_agent_state("heal-test", "分析销售")
+        state["artifact_refs"] = [
+            {"task_id": "s1", "path": str(artifact_path), "row_count": 1}
+        ]
+        result = await graph.ainvoke(state, config=graph_config("heal-test"))
         assert result["task_status"]["a1"] == "completed"
         assert mcp.count("run_python_analysis") == 2
         assert result["final_report"]
@@ -287,6 +320,8 @@ def test_sandbox_self_heals_then_succeeds(tmp_path: Path) -> None:
 
 def test_same_sandbox_fingerprint_fuses_after_second_attempt(tmp_path: Path) -> None:
     tasks = [{"id": "a1", "description": "分析销售", "tool_type": "sandbox", "deps": []}]
+    artifact_path = tmp_path / "input.parquet"
+    pd.DataFrame({"value": [1]}).to_parquet(artifact_path)
 
     async def run() -> None:
         llm = FakeLLM(tasks=tasks)
@@ -307,10 +342,11 @@ def test_same_sandbox_fingerprint_fuses_after_second_attempt(tmp_path: Path) -> 
             ],
         )
         graph = build_agent_graph(make_services(llm, mcp), checkpointer=InMemorySaver())
-        result = await graph.ainvoke(
-            initial_agent_state("fuse-test", "分析销售"),
-            config=graph_config("fuse-test"),
-        )
+        state = initial_agent_state("fuse-test", "分析销售")
+        state["artifact_refs"] = [
+            {"task_id": "s1", "path": str(artifact_path), "row_count": 1}
+        ]
+        result = await graph.ainvoke(state, config=graph_config("fuse-test"))
         assert result.get("__interrupt__")
         assert mcp.count("run_python_analysis") == 2
         interrupt_value = result["__interrupt__"][0].value
@@ -324,6 +360,11 @@ def test_reducers_are_idempotent_under_concurrent_writes() -> None:
     evidence = {"doc_id": "d1", "page_no": 2, "content_raw": "evidence"}
     assert merge_doc_evidences([evidence], [evidence]) == [evidence]
     assert ordered_unique(["a", "b"], ["b", "c"]) == ["a", "b", "c"]
+    same_page_chunks = [
+        {"task_id": "d1", "doc_id": "d1", "page_no": 1, "chunk_id": 1, "content_raw": "a"},
+        {"task_id": "d1", "doc_id": "d1", "page_no": 1, "chunk_id": 2, "content_raw": "b"},
+    ]
+    assert len(merge_doc_evidences(same_page_chunks, [])) == 2
 
 
 def test_planner_repairs_dependency_cycle() -> None:
