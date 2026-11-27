@@ -20,3 +20,4 @@ data/excluded_reports/
 data/ingest_cache/
 data/pdfs/*.png
 eval/results/
+AUDIT_REPORT.md

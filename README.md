@@ -1,5 +1,7 @@
 # InsightAgent — 多源混合决策分析与可溯源研报 Agent 系统
 
+> **Release baseline: `v1.0.0`** — verified architecture and 400-run ablation benchmark.
+
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-1C3C3C)
 ![MCP](https://img.shields.io/badge/Official_MCP_SDK-6A5ACD)
