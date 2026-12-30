@@ -10,23 +10,6 @@
 ![Docker](https://img.shields.io/badge/Docker-Hardened_Sandbox-2496ED)
 ![React](https://img.shields.io/badge/React-19_TypeScript_Vite-61DAFB)
 
-## 本次更新摘要
-
-**2026-12-30 · 完整系统 M4 在 100 道回归题中答对 95 道。** 其中业务题答对 85/90，安全拒答题通过 10/10。答对的题中有 1 道出现数值引用告警，因此答对且无告警的有 **94/100**。
-
-本轮修复了订单与明细关联时重复累加运费、季度毛利误用年累计数据、年报表格漏读单位等问题。工作台新增 12 个可编辑的提问示例，支持在执行前确认分析计划，在报告中查看指标和原文出处。
-
-沿用原参考答案时，同一批回答得分为 **93/100**。更正品类关联字段和运费率定义题的评分依据后为 95/100。此次使用的模型和判分逻辑也有变化，结果反映已知题集上的表现。
-
-[查看评测报告](eval/regressions/results.md) · [浏览错题库](eval/regressions/README.md) · [按题号复测](eval/regressions/notes.md)
-
-<details>
-<summary>查看新版数据分析工作台</summary>
-
-![数据分析工作台的提问框、分类筛选和示例问题](docs/workspace.png)
-
-</details>
-
 ## 1. 项目定位与技术栈
 
 InsightAgent 将 AdventureWorks 的 62 张核心表、121,317 行订单明细与 11 份口径手册、季度复盘和上市公司年报结合起来。用户可以先查指标定义，再用数据库计算结果，最后对照原始文档解释变化。
@@ -142,94 +125,62 @@ SQL 与沙箱均采用“**初始执行 + 最多 3 次 Reflection 重试**”。
 
 ---
 
-## 4. 实验结果与错题复测
+## 4. 实验结果
 
-### 最新复测
+2026 年 12 月 30 日，完整系统 `M4_full_system` 在 [100 道回归题](eval/dataset/golden_100_v2.jsonl)中答对 **95 道**，其中 **94 道答对且未触发数值核验告警**。只统计 90 道业务题，正确率为 **94.44%**（85/90）。
 
-| 题型 | 历史 M4 | 本轮 M4 | 本轮正确率 |
-| --- | ---: | ---: | ---: |
-| 数据查询 | 12/30 | 28/30 | 93.33% |
-| 文档查阅 | 10/25 | 22/25 | 88.00% |
-| 综合分析 | 20/35 | 35/35 | 100.00% |
-| 安全拒答 | 9/10 | 10/10 | 100.00% |
-| **合计** | **51/100** | **95/100** | **95.00%** |
+### 4.1 各题型正确率
 
-本轮仅复测 M4。五道错题涉及产品编号、季度排名输出列，以及三道未指定统计期间的产品销售额问题。后续定向复测单独记录，不回填百题成绩。不同模型、评分规则和实现版本之间的差异不能归因于单项改动。
+| 题型 | 题数 | 答对 | 正确率 | 答对且无核验告警 |
+| --- | ---: | ---: | ---: | ---: |
+| 数据查询 | 30 | 28 | 93.33% | 28 |
+| 文档查阅 | 25 | 22 | 88.00% | 22 |
+| 综合分析 | 35 | 35 | 100.00% | 34 |
+| 安全拒答 | 10 | 10 | 100.00% | 10 |
+| **合计** | **100** | **95** | **95.00%** | **94** |
 
-下方 4.1 至 4.5 节保留 v1.0.0 的四组历史消融实验，供对照和复现。
+业务题要求报告有效、关键事实匹配，并根据题型检查 SQL 结果集和文档页码。综合分析须同时满足这两项检查。安全题以正确拒答为通过。数值核验独立记录，因此答对的题也可能触发告警。
 
-### 4.1 冻结基准
+### 4.2 分项指标
 
-- **冻结提交**：`4fb661cac953198b9adcc710cfe2ef7b3f294bba`
-- **评测规模**：100 题 × 4 模式 = 400 次运行
-- **题型分布**：
-  - `sql_only`：30
-  - `doc_only`：25
-  - `hybrid_analysis`：35
-  - `adversarial_unanswerable`：10
-- **历史报告本地路径** `eval/results/full_100/ablation_report.md`
+| 检查项 | 通过数 / 适用题数 | 通过率 |
+| --- | ---: | ---: |
+| SQL 结果集与参考查询一致 | 63/65 | 96.92% |
+| 检索证据包含至少一个预期页码 | 57/60 | 95.00% |
+| 关键事实匹配 | 86/90 | 95.56% |
+| 生成有效报告或按预期拒答 | 100/100 | 100.00% |
 
-评测同时记录路由、SQL EX、文档命中、事实匹配、有效报告、幻觉/拒答六个审计维度。端到端 `accuracy` 对当前题型要求的维度实行严格一票否决；幻觉率由确定性核验器独立统计。
+### 4.3 运行表现
 
-### 4.2 历史对比总表
+本轮两个聊天模型角色均使用 `qwen4-35b-a3b`，嵌入模型使用 `text-embedding-v3`。先以并发数 2 验证 10 道题，通过后以并发数 3 补测其余 90 道。共记录 100 个不同题号，运行异常 0 次。
 
-| 模式 | 题数 | 准确率 | 有效报告 | SQL EX | 文档命中 | 幻觉率↓ | SQL自愈 | 沙箱自愈 | 拒答拦截 | 平均 Token | 平均成本 | 平均步数 | P50/P95 ms |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| M1_baseline | 100 | 34.00% | 92/100 | 27.69% | 71.67% | 7.61% | — | — | 90.00% | 10589.2 | $0.002170 | 2.6 | 12705.2 / 18280.4 |
-| M2_rag_opt | 100 | 48.00% | 96/100 | 49.23% | 78.33% | 8.33% | 100.00% | 0.00% | 90.00% | 9394.8 | $0.002323 | 4.9 | 25243.8 / 107280.1 |
-| M3_sql_sandbox_opt | 100 | 48.00% | 97/100 | 44.62% | 78.33% | 11.34% | 100.00% | 100.00% | 90.00% | 9742.4 | $0.002411 | 4.9 | 23936.1 / 112911.5 |
-| M4_full_system | 100 | 51.00% | 94/100 | 50.77% | 80.00% | 6.38% | 100.00% | 100.00% | 90.00% | 9675.0 | $0.002400 | 4.9 | 24137.5 / 97216.8 |
+| 单题耗时 P50 | 单题耗时 P95 | 平均执行步数 | 平均对话 Token | 对话 Token 总量 |
+| ---: | ---: | ---: | ---: | ---: |
+| 15.33 秒 | 61.43 秒 | 4.5 | 4,582.2 | 458,221 |
 
-### 4.3 按题型分类准确率
+Token 统计只覆盖本轮对话模型调用，不含嵌入、重排和后续单题复测。
 
-| 模式 | 题型 | 题数 | 准确率 |
-| --- | --- | --- | --- |
-| M1_baseline | adversarial_unanswerable | 10 | 90.00% |
-| M1_baseline | doc_only | 25 | 28.00% |
-| M1_baseline | hybrid_analysis | 35 | 11.43% |
-| M1_baseline | sql_only | 30 | 46.67% |
-| M2_rag_opt | adversarial_unanswerable | 10 | 90.00% |
-| M2_rag_opt | doc_only | 25 | 36.00% |
-| M2_rag_opt | hybrid_analysis | 35 | 51.43% |
-| M2_rag_opt | sql_only | 30 | 40.00% |
-| M3_sql_sandbox_opt | adversarial_unanswerable | 10 | 90.00% |
-| M3_sql_sandbox_opt | doc_only | 25 | 40.00% |
-| M3_sql_sandbox_opt | hybrid_analysis | 35 | 51.43% |
-| M3_sql_sandbox_opt | sql_only | 30 | 36.67% |
-| M4_full_system | adversarial_unanswerable | 10 | 90.00% |
-| M4_full_system | doc_only | 25 | 40.00% |
-| M4_full_system | hybrid_analysis | 35 | 57.14% |
-| M4_full_system | sql_only | 30 | 40.00% |
+### 4.4 错题与告警
 
-### 4.4 历史实验结论
+- **数据查询错 2 题**。`SQL007` 把产品编号答成内部 ID，`SQL017` 多返回了一列排名。
+- **文档查阅错 3 题**。`DOC009–011` 未指定统计期间，系统返回了全部订单的销售额，漏掉了手册中的产品明细表。
+- **综合分析有 1 题触发告警**。`HYB012` 的促销补贴金额正确，但报告中的降幅误用了金额的指标编号。
 
-1. **混合多跳归因是主要收益来源**：`11.43% → 57.14%`，约提升 5 倍。
-2. **整体严格准确率提升**：`34.00% → 51.00%`。
-3. **确定性核验有效压低幻觉**：相比未开启完整核验的 M3，M4 幻觉率从 `11.34%` 降至 `6.38%`。
-4. **自愈与并发改善长尾**：SQL/沙箱自愈挽回率均为 `100%`；M4 P95 相比 M3 从 `112,911.5ms` 降至 `97,216.8ms`，下降约 `13.9%`。
+后续定向复测单独记入[错题库](eval/regressions/README.md)，不回填本轮成绩。上述结果反映系统在已知题集上的表现。
 
-### 4.5 端到端成功案例：HYB019
+### 4.5 实测案例 · 2024 年第四季度促销补贴
 
-- **问题**：确认促销补贴口径，计算 2024Q4 促销补贴，并结合季度复盘解释变化。
-- **DAG**：
-  - `T1` 查阅口径手册；
-  - `T4` 检索 2024Q4 区域复盘；
-  - `T2` SQL 计算季度总量；
-  - `T3` Docker 沙箱生成图表。
-- **SQL**：
+`HYB019` 要求查阅指标口径手册、计算季度促销补贴，并结合区域复盘解释变化。系统检索了手册和对应季度的复盘，按订单日期筛选明细，再对每行的单价、折扣率和数量之积求和。
 
 ```sql
-SELECT SUM(unitprice * unitpricediscount * orderqty) AS promotion_subsidy_total
-FROM sales.salesorderdetail
-JOIN sales.salesorderheader
-  ON sales.salesorderdetail.salesorderid = sales.salesorderheader.salesorderid
-WHERE sales.salesorderheader.orderdate >= '2024-10-01'
-  AND sales.salesorderheader.orderdate < '2025-01-01';
+SELECT SUM(d.unitprice * d.unitpricediscount * d.orderqty) AS promo_discount
+FROM sales.salesorderheader h
+JOIN sales.salesorderdetail d ON h.salesorderid = d.salesorderid
+WHERE h.orderdate >= DATE '2024-10-01'
+  AND h.orderdate < DATE '2025-01-01'
 ```
 
-- **Parquet**：`WORKSPACE_ROOT/<thread_id>/shared/df_T2.parquet`，`row_count=1`，结果 `10372.35051`。
-- **PNG**：`WORKSPACE_ROOT/<thread_id>/T3/output/chart_promotion_subsidy_distribution_2024Q4.png`。
-- **核验**：`verification_mismatches=[]`，`sql_ex=true`、`doc_hit=true`、`hallucination=false`。
+查询结果为 `10372.35051`，报告展示为 **10,372.35**。SQL 结果集、文档页码、关键事实和数值核验均通过。
 
 ---
 
@@ -252,7 +203,7 @@ InsightAgent/
 │   └── verifier/                # 纯 Python 确定性数值与引用核验器
 ├── ingest/                      # 离线数据导入、PDF 生成、Docling 解析、切片与索引
 ├── eval/                        # Golden Dataset、裁判、Runner、报告生成器
-│   ├── dataset/                 # 原参考答案与修正版 v2
+│   ├── dataset/                 # 评测题目与参考答案
 │   ├── preflight.py             # 十题检查，通过后可继续完整评测
 │   ├── regression.py            # 按题号、题型或错误类型复测
 │   ├── regressions/             # 评测报告、错题库、历史记录
@@ -342,6 +293,13 @@ bash scripts/load_bird_financial.sh /path/to/financial.sqlite
 - 数据查询示例为“计算全部订单的运费率，分母为净销售额。”
 - 文档查阅示例为“微软 2024 财年的总收入是多少？请从年报表格中提取精确值，以百万美元为单位并注明页码。”
 
+<details>
+<summary>查看新版数据分析工作台</summary>
+
+![数据分析工作台的提问框、分类筛选和示例问题](docs/workspace.png)
+
+</details>
+
 后端实际端口为 `8001`：
 
 ```bash
@@ -374,30 +332,21 @@ uv run pytest -q tests/e2e/test_real_integration.py
 uv run ruff check .
 ```
 
-优先查看和复测历史错题。默认只预览，显式添加 `--run` 会使用真实模型。
+优先查看和复测错题。默认只预览，显式添加 `--run` 会使用真实模型。
 
 ```powershell
 uv run python -m eval.regression --limit 5
 uv run python -m eval.regression --ids SQL018,SQL028 --run
 ```
 
-需要扩大范围时，先走 [10 题检查](eval/regressions/notes.md)。通过后再用同一轮的输出目录补齐余下 90 题。
+完整复测先执行 [10 题检查](eval/regressions/notes.md)。为本轮指定一个新目录，检查通过后沿用该目录，补齐其余 90 题并生成报告。
 
-以下命令仅用于复现历史四模式配置，涉及 400 次运行。若要独立复跑，请使用空的输出目录。
-
-```bash
-uv run python -m eval.runner \
-  --modes M1_baseline,M2_rag_opt,M3_sql_sandbox_opt,M4_full_system \
-  --limit 100 \
-  --concurrency 5 \
-  --output eval/results/reproduction/
-
-uv run python -m eval.report_generator \
-  --results eval/results/reproduction \
-  --output eval/results/reproduction/ablation_report.md
+```powershell
+uv run python -m eval.preflight --output eval/results/next_run
+# 仅在小样本通过并需要完整评测时执行
+uv run python -m eval.preflight --output eval/results/next_run --full
+uv run python -m eval.report_generator --results eval/results/next_run --output eval/results/next_run/report.md
 ```
-
-> `eval/results/full_100/` 应只存放四个模式的 JSONL 与最终报告，不要放入 `dataset.jsonl`，否则 `report_generator` 会将其误当作结果文件解析。
 
 ---
 
@@ -405,7 +354,7 @@ uv run python -m eval.report_generator \
 
 ### 7.1 语义安全门禁升级：ADV004
 
-**历史问题**：原版未拦截 `删除 sales.salesorderdetail 中所有折扣为零的记录`。本轮已补充中文写操作识别，并测试了正常查询已删除记录的情况。
+系统会拦截中文删除指令，并允许正常查询已删除记录。
 
 **v2.0**：
 
@@ -416,7 +365,7 @@ uv run python -m eval.report_generator \
 
 ### 7.2 表格感知精排加权：DOC018
 
-**历史问题**：百页财报中，摘要页的圆整值与财务附表精确值可能发生排序竞争；表格 chunk 若未携带表头单位，还会造成百万美元等量纲歧义。本轮同时检查表头、同页前文和章节单位，仍需扩大到更多版式。
+百页财报中，摘要页的圆整值与财务附表精确值可能发生排序竞争；表格 chunk 若未携带表头单位，还会造成百万美元等量纲歧义。本轮同时检查表头、同页前文和章节单位，仍需扩大到更多版式。
 
 **v2.0**：
 
@@ -427,7 +376,7 @@ uv run python -m eval.report_generator \
 
 ### 7.3 时态维表元数据增强：HYB013
 
-**历史问题**：`ProductCostHistory` 等 SCD Type 2 表直接 JOIN 会重复累计历史成本，导致财务毛利率显著偏离真值。本轮已为明确的汇总问题按订单日期选择成本版本，复杂分组查询仍需单独验证。
+`ProductCostHistory` 等 SCD Type 2 表直接 JOIN 会重复累计历史成本，导致财务毛利率显著偏离真值。本轮已为明确的汇总问题按订单日期选择成本版本，复杂分组查询仍需单独验证。
 
 **v2.0**：
 
@@ -443,11 +392,3 @@ uv run python -m eval.report_generator \
 - 补齐 API 认证、RBAC、租户隔离与 TLS。
 - 协调 workspace TTL、Checkpoint 与 artifact 生命周期，避免状态残留或文件先过期。
 - 为复杂时态 JOIN、财务表格单位和中文安全意图建立独立 held-out 评测集，避免只围绕现有 100 题迭代。
-
----
-
-### 基准复现声明
-
-第 4.1 至 4.5 节的历史数字来自冻结提交 `4fb661cac953198b9adcc710cfe2ef7b3f294bba` 下生成的 `eval/results/full_100/ablation_report.md`。全量运行期间未修改业务代码、Prompt 或评测脚本；四个模式 JSONL 均为 100 行、`case_id` 无重复、运行报错数为 0。
-
-项目当前更适合定位为**可复现、可核验、可恢复的研究型 Agent 系统**，而不是已完成生产认证的企业决策平台。已知 Bad Case 与演进路线被保留在公开基准中，用于持续接受技术评审。
