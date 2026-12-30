@@ -10,6 +10,8 @@
 ![Docker](https://img.shields.io/badge/Docker-Hardened_Sandbox-2496ED)
 ![React](https://img.shields.io/badge/React-19_TypeScript_Vite-61DAFB)
 
+![数据分析工作台的提问框、分类筛选和示例问题](docs/workspace.png)
+
 ## 1. 项目定位与技术栈
 
 InsightAgent 将 AdventureWorks 的 62 张核心表、121,317 行订单明细与 11 份口径手册、季度复盘和上市公司年报结合起来。用户可以先查指标定义，再用数据库计算结果，最后对照原始文档解释变化。
@@ -292,13 +294,6 @@ bash scripts/load_bird_financial.sh /path/to/financial.sqlite
 - 综合分析示例为“先查阅口径手册，再计算 2024Q3 的财务毛利率，并结合区域复盘解释变化。”
 - 数据查询示例为“计算全部订单的运费率，分母为净销售额。”
 - 文档查阅示例为“微软 2024 财年的总收入是多少？请从年报表格中提取精确值，以百万美元为单位并注明页码。”
-
-<details>
-<summary>查看新版数据分析工作台</summary>
-
-![数据分析工作台的提问框、分类筛选和示例问题](docs/workspace.png)
-
-</details>
 
 后端实际端口为 `8001`：
 
