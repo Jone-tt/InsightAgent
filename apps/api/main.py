@@ -16,6 +16,7 @@ from sse_starlette.sse import EventSourceResponse
 
 import docker
 from apps.api.runtime import (
+    cancel_agent,
     cleanup_expired_workspaces,
     periodic_workspace_cleanup,
     read_metrics,
@@ -24,7 +25,12 @@ from apps.api.runtime import (
     thread_locks,
     trace_store,
 )
-from apps.api.schemas import ChatResumeRequest, ChatResumeResponse, ChatStreamRequest
+from apps.api.schemas import (
+    ChatCancelRequest,
+    ChatResumeRequest,
+    ChatResumeResponse,
+    ChatStreamRequest,
+)
 from packages.agent_core.graph import graph_config, postgres_checkpointer
 from packages.common.config import Settings
 from packages.mcp_servers.doc_knowledge import GetDocPageInput, get_doc_page
@@ -95,9 +101,16 @@ async def chat_stream(payload: ChatStreamRequest) -> EventSourceResponse:
             payload.message,
             payload.ablation,
         ):
+            if event.get("type") == "final_report":
+                event = {**event, "current_node": "completed"}
             yield json.dumps(event, ensure_ascii=False, default=str)
 
     return EventSourceResponse(events())
+
+
+@app.post("/api/chat/cancel")
+async def chat_cancel(payload: ChatCancelRequest) -> dict[str, Any]:
+    return {"thread_id": payload.thread_id, "cancelled": cancel_agent(payload.thread_id)}
 
 
 @app.post("/api/chat/resume", response_model=ChatResumeResponse)
@@ -131,6 +144,7 @@ async def chat_resume(
             verification_mismatches=result.get("verification_mismatches", []),
             chart_paths=result.get("chart_paths", []),
             citations=result.get("citations", []),
+            calc_results_json=result.get("calc_results_json", []),
             pending_interrupt=pending_interrupt,
             task_status=result.get("task_status", {}),
             retry_counts=result.get("retry_counts", {}),
@@ -197,13 +211,36 @@ async def get_thread_trace(thread_id: str) -> dict[str, Any]:
         for task_id, result in task_results.items()
         if isinstance(result, dict) and result.get("sql")
     ]
+    artifacts = [
+        {
+            "task_id": task_id,
+            "path": artifact.get("path"),
+            "row_count": artifact.get("row_count"),
+            "column_types": artifact.get("column_types", {}),
+            "numeric_stats": artifact.get("numeric_stats", {}),
+        }
+        for task_id, result in task_results.items()
+        if isinstance(result, dict)
+        for artifact in [result.get("artifact") or {}]
+        if artifact.get("path")
+    ]
+    metrics = [
+        item
+        for item in (values.get("calc_results_json") or [])
+        if isinstance(item, dict)
+        and re.fullmatch(r"M\d+", str(item.get("id", "")))
+        and item.get("value") is not None
+    ]
+    if not metrics:
+        metrics = read_metrics(thread_id)
     return {
         "thread_id": thread_id,
         "node_durations": trace_store.snapshot(thread_id),
         "task_status": values.get("task_status") or {},
         "retry_counts": values.get("retry_counts") or {},
         "sql": sql_statements,
-        "metrics": read_metrics(thread_id),
+        "artifacts": artifacts,
+        "metrics": metrics,
         "chart_paths": values.get("chart_paths") or [],
         "citations": values.get("citations") or [],
     }

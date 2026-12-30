@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { formatDocCitation } from "../citations";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "";
 
@@ -80,7 +81,15 @@ export function CitationDrawer({ citation, threadId, onClose }: Props) {
         <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white/95 px-6 py-4 backdrop-blur">
           <div>
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-teal-700">Citation</p>
-            <h2 className="mt-1 font-mono text-lg font-semibold text-ink">{citation}</h2>
+            <h2 className="mt-1 text-lg font-semibold text-ink">
+              {citation.startsWith("Doc#")
+                ? formatDocCitation(
+                    citation,
+                    doc ? { [doc.doc_id]: doc.doc_title } : {},
+                  )
+                : citation}
+            </h2>
+            <p className="mt-1 break-all font-mono text-[11px] text-slate-400">{citation}</p>
           </div>
           <button
             type="button"
@@ -101,6 +110,9 @@ export function CitationDrawer({ citation, threadId, onClose }: Props) {
               <div className="rounded-xl bg-slate-50 p-4">
                 <p className="font-semibold text-ink">{doc.doc_title}</p>
                 <p className="mt-1 text-xs text-slate-500">PDF 第 {doc.page_no} 页</p>
+                <p className="mt-2 break-all font-mono text-[11px] text-slate-400">
+                  doc_id: {doc.doc_id}
+                </p>
               </div>
               {doc.chunks.map((chunk, index) => (
                 <div key={`${chunk.section_title}-${index}`} className="rounded-xl border border-slate-200 p-4">

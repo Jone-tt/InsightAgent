@@ -43,6 +43,19 @@ export async function streamChat(
   }
 }
 
+export async function cancelChat(threadId: string): Promise<{ cancelled: boolean }> {
+  const response = await fetch(`${API_BASE}/api/chat/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ thread_id: threadId }),
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`Cancel failed (${response.status}): ${detail}`);
+  }
+  return (await response.json()) as { cancelled: boolean };
+}
+
 export async function resumeChat(
   threadId: string,
   resumeToken: string,

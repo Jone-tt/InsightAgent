@@ -23,25 +23,29 @@ input {
 }
 
 .report-markdown {
-  @apply text-[15px] leading-7 text-slate-700;
+  @apply mx-auto max-w-[920px] text-[15px] leading-7 text-slate-700;
 }
 
 .report-markdown h1,
 .report-markdown h2,
 .report-markdown h3 {
-  @apply mb-3 mt-6 font-semibold text-ink;
+  @apply mb-3 mt-7 font-semibold tracking-tight text-ink;
 }
 
 .report-markdown h1 {
-  @apply text-2xl;
+  @apply text-3xl;
 }
 
 .report-markdown h2 {
-  @apply border-l-4 border-teal-600 pl-3 text-xl;
+  @apply border-l-4 border-teal-600 pl-3 text-2xl;
 }
 
 .report-markdown h3 {
-  @apply text-lg;
+  @apply mt-6 text-xl;
+}
+
+.report-markdown h4 {
+  @apply mb-2 mt-5 text-lg font-semibold text-ink;
 }
 
 .report-markdown p {
@@ -50,26 +54,100 @@ input {
 
 .report-markdown ul,
 .report-markdown ol {
-  @apply my-3 list-disc pl-6;
+  @apply my-3 space-y-1 pl-6;
+}
+
+.report-markdown ul {
+  @apply list-disc;
+}
+
+.report-markdown ol {
+  @apply list-decimal;
+}
+
+.report-markdown li::marker {
+  @apply text-teal-600;
 }
 
 .report-markdown table {
-  @apply my-4 w-full border-collapse text-sm;
+  @apply my-5 w-full overflow-hidden rounded-lg border-collapse text-sm;
 }
 
 .report-markdown th {
-  @apply bg-slate-100 font-semibold;
+  @apply bg-slate-100 font-semibold text-ink;
 }
 
 .report-markdown th,
 .report-markdown td {
-  @apply border border-slate-200 px-3 py-2 text-left;
+  @apply border border-slate-200 px-3 py-2 text-left align-top;
+}
+
+.report-markdown tr:nth-child(even) td {
+  @apply bg-slate-50/60;
+}
+
+.report-markdown pre {
+  @apply my-4 overflow-x-auto rounded-xl bg-slate-900 p-4 text-xs leading-6 text-slate-100;
+}
+
+.report-markdown :not(pre) > code {
+  @apply rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[0.9em] text-teal-800;
 }
 
 .report-markdown blockquote {
-  @apply my-4 border-l-4 border-amber-400 bg-amber-50 px-4 py-2 text-amber-900;
+  @apply my-4 border-l-4 border-amber-400 bg-amber-50 px-4 py-3 text-amber-900;
+}
+
+.report-markdown a {
+  @apply text-teal-700 underline decoration-teal-300 underline-offset-2 hover:text-teal-900;
 }
 
 .citation-link {
-  @apply inline-flex items-center rounded-md bg-teal-50 px-1.5 py-0.5 font-mono text-xs font-semibold text-teal-700 transition hover:bg-teal-100;
+  @apply inline-flex items-center rounded-md border border-teal-200 bg-teal-50 px-1.5 py-0.5 font-sans text-xs font-semibold text-teal-800 transition hover:border-teal-300 hover:bg-teal-100;
+}
+
+.chart-card {
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+.chart-card:hover {
+  @apply -translate-y-0.5 shadow-md;
+}
+
+@media print {
+  body {
+    background: #ffffff;
+  }
+
+  header,
+  form,
+  aside,
+  .no-print {
+    display: none !important;
+  }
+
+  main {
+    display: block !important;
+    max-width: none !important;
+    padding: 0 !important;
+  }
+
+  main > section {
+    width: 100% !important;
+  }
+
+  .print-report {
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+  }
+
+  .report-markdown {
+    max-width: none !important;
+  }
+
+  figure {
+    break-inside: avoid;
+  }
 }

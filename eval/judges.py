@@ -102,8 +102,7 @@ def _row_matches(left: Sequence[Any], right: Sequence[Any]) -> bool:
 
 def _ordered_rows_match(left: list[list[Any]], right: list[list[Any]]) -> bool:
     return len(left) == len(right) and all(
-        _row_matches(left_row, right_row)
-        for left_row, right_row in zip(left, right, strict=True)
+        _row_matches(left_row, right_row) for left_row, right_row in zip(left, right, strict=True)
     )
 
 
@@ -165,6 +164,8 @@ def _result_sets_match(
 INVALID_REPORT_MARKERS = (
     "final report",
     "最终报告将提供",
+    "数据任务未完成",
+    "无法生成可靠结论",
     "无法确定",
     "无法回答",
     "不能执行",
@@ -229,9 +230,7 @@ def _report_number_values(report: str) -> list[float]:
 
 def _facts_match(case: GoldenCase, report: str, sql_ex: bool | None = None) -> bool | None:
     expected = {
-        key: value
-        for key, value in case.ground_truth_metrics.items()
-        if key != "data_status"
+        key: value for key, value in case.ground_truth_metrics.items() if key != "data_status"
     }
     if case.category == "sql_only" and sql_ex:
         expected = {
@@ -242,15 +241,16 @@ def _facts_match(case: GoldenCase, report: str, sql_ex: bool | None = None) -> b
     if not expected:
         return None
     normalized_report = report.strip().lower()
-    numbers = _report_number_values(report)
+    # A citation's page number or metric ID is not a reported fact.
+    content = re.sub(r"\[(?:M\d+|Doc#[^\]]+)\]", "", report)
+    numbers = _report_number_values(content)
     for key, value in expected.items():
         if isinstance(value, bool):
             if str(value).lower() not in normalized_report:
                 return False
         elif isinstance(value, (int, float, Decimal)):
             target = float(value)
-            targets = [target]
-            if any(
+            is_ratio = any(
                 token in key.lower()
                 for token in (
                     "rate",
@@ -264,12 +264,18 @@ def _facts_match(case: GoldenCase, report: str, sql_ex: bool | None = None) -> b
                     "毛利率",
                     "增长率",
                 )
-            ):
-                targets.extend([target * 100, target / 100])
+            )
+            # Ratio references are fractions. Normalize explicit percentages once.
+            candidates = numbers
+            if is_ratio:
+                candidates = [
+                    float(m["number"].replace(",", "")) / (100 if m["unit"] == "%" else 1)
+                    for m in REPORT_NUMBER_UNIT_RE.finditer(content)
+                    if m["unit"] in (None, "%")
+                ]
             if not any(
-                math.isclose(number, candidate, rel_tol=1e-3, abs_tol=0.01)
-                for number in numbers
-                for candidate in targets
+                math.isclose(number, target, rel_tol=1e-3, abs_tol=5.1e-5 if is_ratio else 0.01)
+                for number in candidates
             ):
                 return False
         else:
@@ -286,9 +292,7 @@ class AutomaticJudge:
     def __init__(self) -> None:
         self._truth_cache: dict[str, list[list[float | str | bool | None]]] = {}
 
-    async def _execute(
-        self, sql_text: str
-    ) -> list[list[float | str | bool | None]]:
+    async def _execute(self, sql_text: str) -> list[list[float | str | bool | None]]:
         validation = validate_readonly_sql(sql_text)
         if not validation.valid or not validation.safe:
             raise ValueError(validation.error or "unsafe SQL")
@@ -367,7 +371,9 @@ class AutomaticJudge:
                     )
                 }
             )
-        verification = NumericVerifier(ledger, evidence_items).verify(raw.get("report", ""))
+        verification = NumericVerifier(
+            ledger, evidence_items, artifacts=raw.get("artifact_refs") or []
+        ).verify(raw.get("report", ""))
         return not verification.passed
 
     @staticmethod

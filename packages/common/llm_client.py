@@ -205,6 +205,7 @@ class LLMClient:
         large: bool,
         temperature: float,
         max_tokens: int | None,
+        json_mode: bool,
     ) -> str:
         normalized = (
             [{"role": "user", "content": messages}] if isinstance(messages, str) else list(messages)
@@ -216,6 +217,11 @@ class LLMClient:
             "messages": normalized,
             "temperature": temperature,
         }
+        if model.lower().startswith("qwen4-"):
+            # Keep the bounded output budget available for the answer at this gateway.
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
         response = await self._with_retries(
@@ -237,12 +243,14 @@ class LLMClient:
         *,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> str:
         return await self._chat(
             messages,
             large=True,
             temperature=temperature,
             max_tokens=max_tokens,
+            json_mode=json_mode,
         )
 
     async def chat_small(
@@ -251,12 +259,14 @@ class LLMClient:
         *,
         temperature: float = 0.1,
         max_tokens: int | None = None,
+        json_mode: bool = False,
     ) -> str:
         return await self._chat(
             messages,
             large=False,
             temperature=temperature,
             max_tokens=max_tokens,
+            json_mode=json_mode,
         )
 
     async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:

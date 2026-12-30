@@ -5,6 +5,11 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from packages.agent_core.business_metrics import (
+    TOTAL_INSTRUCTION,
+    standard_metric,
+    unscoped_product,
+)
 from packages.agent_core.runtime import NodeServices, parse_json_object
 from packages.agent_core.state import AmbiguousTerm, SubTask
 
@@ -48,17 +53,41 @@ HANDBOOK_MARKERS = ("口径", "定义", "手册", "指标")
 REVIEW_MARKERS = ("复盘", "异常", "区域", "原因", "变化")
 SQL_BREAKDOWN_MARKERS = (
     "按区域",
-    "各地区",
+    "各区域",
     "分区域",
     "区域拆解",
+    "区域经营表现",
+    "区域表现",
+    "区域对比",
     "按季度",
     "各季度",
     "按品类",
     "各品类",
+    "趋势",
+    "分布",
+    "对比",
     "分组",
     "排名",
     "top",
     "前",
+)
+SQL_DIMENSION_RULES = (
+    (
+        ("按区域", "各区域", "分区域", "区域拆解", "区域经营表现", "区域表现", "区域对比"),
+        "必须按区域维度 GROUP BY（例如 salesterritory.name），返回各区域销售额与订单量",
+    ),
+    (
+        ("按品类", "各品类", "品类", "类别"),
+        "必须按品类维度 GROUP BY，返回各品类的聚合指标",
+    ),
+    (
+        ("按季度", "各季度", "季度趋势", "月度趋势", "按月", "趋势"),
+        "必须按时间维度 GROUP BY（例如 date_trunc('month'/'quarter', orderdate)）",
+    ),
+    (
+        ("分布", "对比"),
+        "必须按题干中的对比或分布维度 GROUP BY，不得只返回全局总量",
+    ),
 )
 
 
@@ -89,8 +118,10 @@ def annotate_doc_tasks(tasks: list[SubTask], user_query: str) -> list[SubTask]:
     needs_handbook = scope == "internal" and any(
         marker in normalized_query for marker in HANDBOOK_MARKERS
     )
-    needs_review = scope == "internal" and period is not None and any(
-        marker in normalized_query for marker in REVIEW_MARKERS
+    needs_review = (
+        scope == "internal"
+        and period is not None
+        and any(marker in normalized_query for marker in REVIEW_MARKERS)
     )
     annotated: list[SubTask] = []
     for task in tasks:
@@ -144,22 +175,61 @@ def annotate_doc_tasks(tasks: list[SubTask], user_query: str) -> list[SubTask]:
 
 def annotate_sql_tasks(tasks: list[SubTask], user_query: str) -> list[SubTask]:
     normalized_query = user_query.lower()
-    if any(marker in normalized_query for marker in SQL_BREAKDOWN_MARKERS):
+    matched_rules = [
+        instruction
+        for markers, instruction in SQL_DIMENSION_RULES
+        if any(marker in normalized_query for marker in markers)
+    ]
+    if matched_rules:
+        suffix = "；".join(matched_rules) + "。不要只返回全局总量。"
+    elif any(marker in normalized_query for marker in SQL_BREAKDOWN_MARKERS):
         return tasks
-    suffix = "仅返回题干要求的总量聚合结果；不要按区域、季度或品类分组。"
+    else:
+        suffix = TOTAL_INSTRUCTION
+
     annotated: list[SubTask] = []
     for task in tasks:
         if task.tool_type != "sql":
             annotated.append(task)
             continue
         description = task.description
-        if any(marker in description.lower() for marker in SQL_BREAKDOWN_MARKERS):
-            annotated.append(task)
-            continue
         if suffix not in description:
             description = f"{description}{suffix}"
         annotated.append(task.model_copy(update={"description": description}))
     return annotated
+
+
+def merge_sandbox_tasks(tasks: list[SubTask]) -> list[SubTask]:
+    sandboxes = [task for task in tasks if task.tool_type == "sandbox"]
+    if len(sandboxes) <= 1:
+        return tasks
+    keeper = sandboxes[0]
+    removed_ids = {task.id for task in sandboxes[1:]}
+    descriptions = list(
+        dict.fromkeys(task.description for task in sandboxes if task.description.strip())
+    )
+    merged_description = "；".join(descriptions) + "；在同一任务中完成统计分析与可视化出图。"
+    merged_deps = list(
+        dict.fromkeys(
+            dependency
+            for task in sandboxes
+            for dependency in task.deps
+            if dependency not in removed_ids
+        )
+    )
+    keeper = keeper.model_copy(update={"description": merged_description, "deps": merged_deps})
+    merged: list[SubTask] = []
+    for task in tasks:
+        if task.id in removed_ids:
+            continue
+        if task.id == keeper.id:
+            merged.append(keeper)
+            continue
+        deps = [keeper.id if dependency in removed_ids else dependency for dependency in task.deps]
+        if deps != task.deps:
+            task = task.model_copy(update={"deps": deps})
+        merged.append(task)
+    return merged
 
 
 def topological_sort(tasks: list[SubTask]) -> list[SubTask]:
@@ -198,6 +268,48 @@ def repair_plan(tasks: list[SubTask]) -> tuple[list[SubTask], bool]:
         return topological_sort(repaired), True
 
 
+def _metric_plan(query: str) -> PlannerOutput | None:
+    if product := unscoped_product(query):
+        return PlannerOutput(
+            tasks=[
+                SubTask(
+                    id="DOC_PRODUCT",
+                    description=f"查阅口径手册产品明细表中 {product} 的净销售额。",
+                    tool_type="doc",
+                ),
+                SubTask(
+                    id="SQL_PRODUCT",
+                    description=f"计算产品名称为 {product} 的全部订单净销售额。",
+                    tool_type="sql",
+                ),
+            ]
+        )
+    spec = standard_metric(query)
+    if not spec:
+        return None
+    period, metric, denominator = spec
+    tasks = []
+    if "手册" in query or "来源" in query:
+        tasks.append(
+            SubTask(
+                id="DOC_HANDBOOK",
+                description=f"查阅指标口径手册，确认{metric}的定义与公式。",
+                tool_type="doc",
+                deps=[],
+            )
+        )
+    tasks.append(
+        SubTask(
+            id="SQL_METRIC",
+            description=f"计算{period}的{metric}{denominator or ''}。",
+            tool_type="sql",
+            deps=[task.id for task in tasks],
+        )
+    )
+    # annotate_doc_tasks adds the requested review separately, with its period filter.
+    return PlannerOutput(tasks=tasks)
+
+
 def make_planner_node(services: NodeServices):
     async def planner_node(state: dict[str, Any]) -> dict[str, Any]:
         prompt = f"""Create a deterministic enterprise analysis DAG for the question.
@@ -206,6 +318,9 @@ Return JSON only:
 Rules:
 - Use doc for document retrieval, sql for database extraction, sandbox for Python analysis/charts.
 - A sandbox task must depend on the sql task whose artifact it uses.
+- Create at most one sandbox task for the same analysis goal; combine statistics and charting.
+- When the question explicitly asks for regional/category/time trends, distribution, or comparison,
+  the SQL task must GROUP BY the requested dimension instead of returning one global total.
 - Do not create more than 12 tasks.
 - Detect metric definitions that require human disambiguation.
 - When a question asks for both a metric definition and a specific quarterly review, create
@@ -216,11 +331,22 @@ Rules:
 
 Question: {state["user_query"]}
 """
-        output = PlannerOutput.model_validate(
-            parse_json_object(await services.llm.chat_large(prompt, max_tokens=1200))
+        output = _metric_plan(state["user_query"]) or PlannerOutput.model_validate(
+            parse_json_object(
+                await services.llm.chat_large(prompt, max_tokens=1200, json_mode=True)
+            )
         )
-        tasks = annotate_doc_tasks(output.tasks, state["user_query"])
+        normalized_tasks: list[SubTask] = []
+        for task in output.tasks:
+            update: dict[str, Any] = {}
+            if str(task.doc_type).strip().lower() in {"", "null", "none"}:
+                update["doc_type"] = None
+            if str(task.fiscal_period).strip().lower() in {"", "null", "none"}:
+                update["fiscal_period"] = None
+            normalized_tasks.append(task.model_copy(update=update))
+        tasks = annotate_doc_tasks(normalized_tasks, state["user_query"])
         tasks = annotate_sql_tasks(tasks, state["user_query"])
+        tasks = merge_sandbox_tasks(tasks)
         tasks, repaired = repair_plan(tasks)
         return {
             "plan": [task.model_dump() for task in tasks],

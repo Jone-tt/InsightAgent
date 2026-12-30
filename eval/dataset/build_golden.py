@@ -16,7 +16,7 @@ from eval.dataset.schema import GoldenCase
 from packages.common.config import Settings
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OUTPUT = ROOT / "eval" / "dataset" / "golden_100.jsonl"
+DEFAULT_OUTPUT = ROOT / "eval" / "dataset" / "golden_100_v2.jsonl"
 PDF_DIR = ROOT / "data" / "pdfs"
 
 
@@ -69,7 +69,7 @@ WITH order_lines AS (
     JOIN sales.salesorderdetail d ON d.salesorderid = h.salesorderid
     JOIN production.product p ON p.productid = d.productid
     LEFT JOIN production.productsubcategory sc ON sc.productsubcategoryid = p.productsubcategoryid
-    LEFT JOIN production.productcategory pc ON pc.productcategoryid = sc.productsubcategoryid
+    LEFT JOIN production.productcategory pc ON pc.productcategoryid = sc.productcategoryid
     LEFT JOIN sales.salesterritory st ON st.territoryid = h.territoryid
     LEFT JOIN LATERAL (
         SELECT pch.standardcost
@@ -402,7 +402,7 @@ def doc_cases() -> list[GoldenCase]:
         ),
         ("活跃客户的 30 天口径是什么？", 1, {"window_days": 30}),
         ("活跃客户的 90 天口径是什么？", 1, {"window_days": 90}),
-        ("运费率有哪两种口径？", 1, {"freight_rate": 0.5215}),
+        ("运费率有哪两种口径？", 1, {"net": "净收入口径", "gross": "总收款口径"}),
         ("口径手册中最新季度的净销售额是多少？", 1, {"net_sales": 7_178_309.78}),
         ("口径手册中最新季度的销售成本是多少？", 1, {"cost": 5_626_758.90}),
         ("口径手册中最新季度的促销补贴是多少？", 1, {"promo_discount": 12_939.20}),
@@ -626,7 +626,7 @@ def _json_value(value: Any) -> Any:
 
 async def _populate_metrics(cases: list[GoldenCase]) -> None:
     settings = Settings()
-    dsn = settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+    dsn = settings.readonly_database_url.replace("postgresql+psycopg://", "postgresql://", 1)
     async with await psycopg.AsyncConnection.connect(
         dsn, row_factory=dict_row, connect_timeout=10
     ) as connection:

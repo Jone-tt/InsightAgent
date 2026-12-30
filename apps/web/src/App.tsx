@@ -1,13 +1,25 @@
-import { useState, type FormEvent } from "react";
-import { resumeChat, streamChat } from "./api";
+import { useRef, useState, type FormEvent } from "react";
+import { cancelChat, resumeChat, streamChat } from "./api";
 import { CitationDrawer } from "./components/CitationDrawer";
 import { DagProgress } from "./components/DagProgress";
 import { HitlCard } from "./components/HitlCard";
+import { KpiSummary } from "./components/KpiSummary";
 import { ReportView } from "./components/ReportView";
+import { TracePanel } from "./components/TracePanel";
 import type { PlanTask, RouteType, SseEvent } from "./types";
 
+import { Examples, Icon, ScopeGuide, Welcome } from "./components/Workspace";
+
+function runError(message: string) {
+  if (/model not found/i.test(message)) return "当前配置的聊天模型不可用，请检查服务端开放的模型名称。";
+  if (/failed to fetch|stream request failed|networkerror/i.test(message)) {
+    return "无法连接分析服务，请检查后端是否已启动。问题已保留，可以重新提交。";
+  }
+  return message;
+}
+
 export default function App() {
-  const [question, setQuestion] = useState("结合口径手册和销售数据，分析区域经营表现并给出图表");
+  const [question, setQuestion] = useState("");
   const [reviewMode, setReviewMode] = useState(true);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [events, setEvents] = useState<SseEvent[]>([]);
@@ -19,11 +31,42 @@ export default function App() {
   const [liveText, setLiveText] = useState("");
   const [report, setReport] = useState("");
   const [charts, setCharts] = useState<Array<{ task_id: string; path: string }>>([]);
+  const [citations, setCitations] = useState<Array<Record<string, unknown>>>([]);
+  const [calcResults, setCalcResults] = useState<Array<Record<string, unknown>>>([]);
   const [verificationPassed, setVerificationPassed] = useState(false);
   const [taskStatuses, setTaskStatuses] = useState<Record<string, string>>({});
   const [retryCounts, setRetryCounts] = useState<Record<string, number>>({});
   const [citation, setCitation] = useState<string | null>(null);
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [mobileProgressOpen, setMobileProgressOpen] = useState(false);
   const [error, setError] = useState("");
+  const abortRef = useRef<AbortController | null>(null);
+
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const busy = streaming || resumeLoading;
+  const home = !report && !hitl && !busy;
+  const incomplete = /数据任务未完成|无法生成可靠结论/.test(report);
+  const passed = verificationPassed && !incomplete && route !== "refusal";
+  const fillQuestion = (value: string) => {
+    setQuestion(value);
+    setError("");
+    requestAnimationFrame(() => {
+      const input = inputRef.current;
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(value.length, value.length);
+      input?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+  };
+  const newAnalysis = (value = "") => {
+    setReport("");
+    setThreadId(null);
+    setTraceOpen(false);
+    setCitation(null);
+    setMobileProgressOpen(false);
+    setLiveText("");
+    setHitl(null);
+    fillQuestion(value);
+  };
 
   const handleEvent = (event: SseEvent) => {
     setEvents((current) => [...current, event]);
@@ -44,10 +87,32 @@ export default function App() {
         setHitl(event);
         setStreaming(false);
         break;
+      case "node_end": {
+        const output = event.output ?? {};
+        const statuses = output.task_status as Record<string, string> | undefined;
+        const counts = output.retry_counts as Record<string, number> | undefined;
+        if (statuses) {
+          setTaskStatuses((current) => ({ ...current, ...statuses }));
+        }
+        if (counts) {
+          setRetryCounts((current) => ({ ...current, ...counts }));
+        }
+        break;
+      }
       case "final_report":
         setReport(event.report ?? "");
+        if (event.verification_mismatches?.length) setVerificationPassed(false);
         setCharts(event.chart_paths ?? []);
+        setCitations(event.citations ?? []);
+        setCalcResults(event.calc_results_json ?? []);
+        setTaskStatuses((current) => ({ ...current, ...(event.task_status ?? {}) }));
+        setRetryCounts((current) => ({ ...current, ...(event.retry_counts ?? {}) }));
         setHitl(null);
+        setStreaming(false);
+        break;
+      case "done":
+        setTaskStatuses((current) => ({ ...current, ...(event.task_status ?? {}) }));
+        setRetryCounts((current) => ({ ...current, ...(event.retry_counts ?? {}) }));
         setStreaming(false);
         break;
       case "error":
@@ -59,8 +124,9 @@ export default function App() {
 
   const startChat = async (event: FormEvent) => {
     event.preventDefault();
-    if (!question.trim() || streaming) return;
+    if (!question.trim() || busy || hitl) return;
     const nextThread = `web_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    window.scrollTo(0, 0);
     setThreadId(nextThread);
     setEvents([]);
     setPlan([]);
@@ -68,18 +134,57 @@ export default function App() {
     setHitl(null);
     setReport("");
     setCharts([]);
+    setCitations([]);
+    setCalcResults([]);
     setLiveText("");
     setVerificationPassed(false);
     setTaskStatuses({});
     setRetryCounts({});
+    setTraceOpen(false);
     setError("");
     setStreaming(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      await streamChat(nextThread, question.trim(), reviewMode, handleEvent);
+      let finished = false;
+      await streamChat(nextThread, question.trim(), reviewMode, (frame) => {
+        if (controller.signal.aborted || abortRef.current !== controller) return;
+        if (["final_report", "hitl_interrupt", "error"].includes(frame.type)) finished = true;
+        handleEvent(frame);
+      }, controller.signal);
+      if (!finished && !controller.signal.aborted) {
+        setError("分析连接已中断，未收到完整报告。请稍后重试。");
+      }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-      setStreaming(false);
+      if (!controller.signal.aborted) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setStreaming(false);
+      }
     }
+  };
+
+  const cancelRun = () => {
+    abortRef.current?.abort();
+    if (threadId) {
+      void cancelChat(threadId).catch(() => undefined);
+    }
+    setStreaming(false);
+    setMobileProgressOpen(false);
+    setError("已停止本次分析，问题内容已保留。");
+  };
+
+  const downloadMarkdown = () => {
+    const blob = new Blob([report], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `InsightAgent_${threadId ?? "report"}.md`;
+    anchor.click();
+    URL.revokeObjectURL(url);
   };
 
   const submitDecision = async (decision: Record<string, unknown>) => {
@@ -88,6 +193,7 @@ export default function App() {
     setError("");
     try {
       const result = await resumeChat(threadId, hitl.resume_token, decision);
+      if (Array.isArray(decision.plan)) setPlan(decision.plan as PlanTask[]);
       if (result.pending_interrupt) {
         setHitl({
           type: "hitl_interrupt",
@@ -96,8 +202,15 @@ export default function App() {
         });
       } else {
         setHitl(null);
+        if (decision.action === "cancel" && hitl.payload?.type === "plan_confirmation") {
+          newAnalysis(question);
+          return;
+        }
+        if (!result.final_report) setError("任务已结束，未生成可用报告。");
         setReport(result.final_report);
         setCharts(result.chart_paths);
+        setCitations(result.citations);
+        setCalcResults(result.calc_results_json);
         setVerificationPassed(result.verification_mismatches.length === 0);
         setTaskStatuses(result.task_status);
         setRetryCounts(result.retry_counts);
@@ -110,103 +223,195 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-mist">
-      <header className="border-b border-slate-200 bg-ink text-white">
-        <div className="mx-auto flex max-w-[1500px] items-center justify-between px-6 py-5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-teal-500 font-bold">IA</div>
-            <div>
-              <h1 className="text-lg font-semibold tracking-wide">InsightAgent</h1>
-              <p className="text-xs text-slate-300">多源混合决策分析工作台</p>
-            </div>
+    <div className="workspace">
+      <header className="masthead no-print">
+        <div className="mast-inner">
+          <div className="brand">
+            <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+              <path fill="#224ceb" d="M2 24 9 20V10l9-5v20L2 34Z"/>
+              <path fill="#729aff" d="M20 4 28 0v21l-8 4Z"/>
+              <path fill="#103abe" d="M11 32 34 19v8L22 34H11Z"/>
+            </svg>
+            InsightAgent<span>数据分析工作台</span>
           </div>
-          <div className="hidden items-center gap-2 text-xs text-slate-300 sm:flex">
-            <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            MCP · LangGraph · Deterministic Verifier
-          </div>
+          <nav>
+            <ScopeGuide />
+            {!home && <button className="nav-link lg:hidden" onClick={() => setMobileProgressOpen(true)}>
+              <Icon name="progress" size={16}/>进度
+            </button>}
+            {!home && !busy && !hitl && <button className="nav-link new-run" onClick={() => newAnalysis()}>
+              <Icon name="plus" size={16}/>新分析
+            </button>}
+          </nav>
         </div>
       </header>
 
-      <main className="mx-auto grid max-w-[1500px] gap-6 px-6 py-6 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <section className="min-w-0 space-y-5">
-          <form onSubmit={startChat} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <label htmlFor="question" className="text-sm font-semibold text-ink">
-              提出决策问题
-            </label>
-            <textarea
-              id="question"
-              value={question}
-              onChange={(event) => setQuestion(event.target.value)}
-              className="mt-3 h-24 w-full resize-none rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm leading-6 outline-none transition focus:border-teal-500 focus:bg-white"
-              placeholder="例如：结合区域复盘和销售明细，解释毛利率变化并画出区域拆解图"
-            />
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-              <label className="flex items-center gap-2 text-xs text-slate-500">
-                <input
-                  type="checkbox"
-                  checked={reviewMode}
-                  onChange={(event) => setReviewMode(event.target.checked)}
-                  className="accent-teal-600"
-                />
-                审校模式（强制触出口径确认 HITL）
-              </label>
-              <button
-                type="submit"
-                disabled={streaming || !question.trim()}
-                className="rounded-xl bg-teal-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {streaming ? "分析中…" : "开始研判"}
-              </button>
-            </div>
-          </form>
-
-          {error && (
-            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-              {error}
+      <main className={home ? "landing" : "results"}>
+        <section className="min-w-0">
+          {home ? (
+            <>
+              <Welcome />
+              <form className="composer" onSubmit={startChat}>
+                <textarea ref={inputRef} id="question" maxLength={8000} aria-label="分析问题"
+                  rows={3} placeholder="输入问题，或选择下方示例后编辑…"
+                  value={question} onChange={(event) => setQuestion(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)
+                      && !event.nativeEvent.isComposing && !event.repeat) {
+                      event.preventDefault();
+                      event.currentTarget.form?.requestSubmit();
+                    }
+                  }} />
+                <div className="composer-controls">
+                  <label className="review-switch" title="复杂分析会先展示执行计划，确认后再运行">
+                    <input type="checkbox" checked={reviewMode}
+                      onChange={(event) => setReviewMode(event.target.checked)}/>
+                    <span aria-hidden="true" />综合分析前确认计划
+                  </label>
+                  <div className="flex items-center gap-3">
+                    {question && <button type="button" className="nav-link clear" onClick={() => fillQuestion("")}>清空</button>}
+                    <kbd>{navigator.platform.includes("Mac") ? "⌘" : "Ctrl"} + Enter</kbd>
+                    <button type="submit" className="primary" disabled={!question.trim()}>
+                      开始分析<Icon name="up" size={17}/>
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </>
+          ) : (
+            <div className="run-question no-print">
+              <div><span>{hitl ? "等待确认" : busy ? "正在分析" : "分析问题"}</span>
+                <p>{question}</p></div>
+              {streaming ? <button className="nav-link" onClick={cancelRun}>
+                <Icon name="stop" size={15}/>停止分析
+              </button> : !hitl && <button className="nav-link" onClick={() => newAnalysis(question)}>
+                修改问题
+              </button>}
             </div>
           )}
 
-          {hitl && <HitlCard event={hitl} loading={resumeLoading} onSubmit={submitDecision} />}
+          {error && (
+            <div className="no-print flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+              <span role="alert" className="break-all">{runError(error)}</span>
+              <button
+                type="button"
+                onClick={() => setError("")}
+                className="shrink-0 rounded-full bg-white/70 px-2 py-1 text-xs text-red-600"
+              >
+                关闭
+              </button>
+            </div>
+          )}
 
-          {liveText && !report && (
+          {home && <Examples question={question} onPick={fillQuestion}/>}
+          {hitl && <div className="no-print"><HitlCard event={hitl} loading={resumeLoading} onSubmit={submitDecision} /></div>}
+
+          {busy && liveText && !report && (
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <p className="mb-2 text-xs font-semibold uppercase tracking-[0.16em] text-teal-700">Streaming</p>
               <p className="whitespace-pre-wrap text-sm leading-6 text-slate-600">{liveText}</p>
             </div>
           )}
 
-          {report ? (
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
+          {report && (
+            <div className="print-report rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
               <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
                 <div>
-                  <p className="text-xs font-semibold uppercase tracking-[0.18em] text-teal-700">Decision Report</p>
-                  <h2 className="mt-1 text-xl font-semibold text-ink">研判报告</h2>
+                  <p className="text-xs font-semibold uppercase tracking-[0.18em] text-teal-700">Analysis Report</p>
+                  <h2 className="mt-1 text-xl font-semibold text-ink">{incomplete ? "任务未完成" : route === "refusal" ? "请求未执行" : "分析报告"}</h2>
                 </div>
-                <span className="rounded-full bg-slate-100 px-3 py-1 font-mono text-xs text-slate-500">
-                  {threadId}
-                </span>
+                <div className="no-print flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={downloadMarkdown}
+                    className="rounded-full border border-slate-200 px-3 py-1 text-xs text-slate-500 transition hover:border-teal-300 hover:text-teal-700"
+                  >
+                    导出 Markdown
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="rounded-full border border-slate-200 px-3 py-1 text-xs text-slate-500 transition hover:border-teal-300 hover:text-teal-700"
+                  >
+                    打印 / 存 PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTraceOpen((current) => !current)}
+                    className="rounded-full border border-slate-200 px-3 py-1 text-xs text-slate-500 transition hover:border-teal-300 hover:text-teal-700"
+                  >
+                    {traceOpen ? "收起执行溯源" : "查看 SQL 与指标明细"}
+                  </button>
+                  {traceOpen && <span className="break-all font-mono text-xs text-slate-500">{threadId}</span>}
+                </div>
               </div>
-              <ReportView report={report} chartPaths={charts} onCitation={setCitation} />
+              {passed && <KpiSummary metrics={calcResults} />}
+              <TracePanel threadId={threadId} open={traceOpen} onClose={() => setTraceOpen(false)} />
+              <ReportView
+                report={report}
+                chartPaths={charts}
+                citations={citations}
+                onCitation={setCitation}
+              />
             </div>
-          ) : (
-            <div className="rounded-2xl border border-dashed border-slate-300 bg-white/60 p-10 text-center">
-              <p className="font-semibold text-slate-600">报告将在这里流式生成</p>
-              <p className="mt-2 text-sm text-slate-400">
-                路由、并发任务、HITL 确认与确定性核验状态会实时显示在右侧。
-              </p>
+          )}
+          {busy && !hitl && !report && (
+            <div role="status" className="run-wait">
+              <span className="pulse" />
+              {route === "sql_only" ? "正在查询经营数据" : route === "rag_only" ? "正在检索文档" : "正在处理分析请求"}
             </div>
           )}
         </section>
 
-        <DagProgress
-          events={events}
-          plan={plan}
-          route={route}
-          verificationPassed={verificationPassed}
-          taskStatuses={taskStatuses}
-          retryCounts={retryCounts}
-        />
+        {!home && <div className="hidden lg:block">
+          <DagProgress
+            events={events}
+            plan={plan}
+            route={route}
+            verificationPassed={passed}
+            pending={Boolean(hitl)}
+            incomplete={incomplete}
+            completed={Boolean(report)}
+            taskStatuses={taskStatuses}
+            retryCounts={retryCounts}
+          />
+        </div>}
       </main>
+
+      {!home && mobileProgressOpen && (
+        <div
+          className="no-print fixed inset-0 z-50 flex justify-end bg-slate-950/35 lg:hidden"
+          onClick={() => setMobileProgressOpen(false)}
+        >
+          <aside
+            className="h-full w-[min(360px,92vw)] overflow-y-auto bg-mist p-4 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-sm font-semibold text-ink">执行进度</span>
+              <button
+                type="button"
+                onClick={() => setMobileProgressOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-slate-500 shadow-sm"
+                aria-label="关闭执行进度"
+              >
+                ×
+              </button>
+            </div>
+            <DagProgress
+              events={events}
+              plan={plan}
+              route={route}
+              verificationPassed={passed}
+            pending={Boolean(hitl)}
+            incomplete={incomplete}
+              completed={Boolean(report)}
+              taskStatuses={taskStatuses}
+              retryCounts={retryCounts}
+            />
+          </aside>
+        </div>
+      )}
 
       <CitationDrawer citation={citation} threadId={threadId} onClose={() => setCitation(null)} />
     </div>

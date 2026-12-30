@@ -3,13 +3,13 @@ from decimal import Decimal
 
 import pytest
 
+from eval.dataset.schema import GoldenCase
 from eval.judges import (
     _canonical_rows,
     _facts_match,
     _requires_ordered_comparison,
     _result_sets_match,
 )
-from eval.dataset.schema import GoldenCase
 
 
 def _rows(*values: object) -> list[list[object]]:
@@ -118,3 +118,15 @@ def test_facts_match_normalizes_thousands_and_million_unit() -> None:
         ground_truth_metrics={"net_sales": 391035},
     )
     assert _facts_match(case, "总净销售额为 391,035 百万美元。") is True
+
+
+def test_zero_or_citation_cannot_stand_in_for_a_nonzero_margin() -> None:
+    case = GoldenCase(
+        case_id="SQL900", category="sql_only", query="管理调整后毛利率",
+        expected_route="sql_only", ground_truth_metrics={"adjusted_margin": 0.085326},
+    )
+    assert not _facts_match(case, "毛利率为 0.0 [M1]。")
+    assert not _facts_match(case, "毛利率为 0.085326% [M1]。")
+    assert _facts_match(case, "毛利率为 8.53% [M1]。")
+    case.ground_truth_metrics = {"orders": 1}
+    assert not _facts_match(case, "订单数未知 [M1]。")

@@ -45,6 +45,11 @@ def worker_input_from_state(state: dict[str, Any], task: dict[str, Any]) -> Work
         task=task,
         thread_id=state["thread_id"],
         user_query=state["user_query"],
+        selected_terms={
+            item["term"]: item["selected"]
+            for item in state.get("ambiguous_terms") or []
+            if item.get("term") and item.get("selected")
+        },
         doc_evidences=list(state.get("doc_evidences") or []),
         metric_definitions=list(state.get("metric_definitions") or []),
         linked_schema=list(state.get("linked_schema") or []),

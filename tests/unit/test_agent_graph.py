@@ -13,6 +13,7 @@ from packages.agent_core.nodes.planner import (
     SubTask,
     annotate_doc_tasks,
     annotate_sql_tasks,
+    merge_sandbox_tasks,
     repair_plan,
 )
 from packages.agent_core.nodes.synthesizer import make_synthesize_node
@@ -396,11 +397,13 @@ def test_sql_hybrid_plan_annotates_quarterly_review_filter() -> None:
     ]
     annotated = annotate_doc_tasks(
         tasks,
-        "先查阅口径手册确认运费的定义，再计算 2024Q3 的运费，并结合对应季度的区域复盘说明主要变化。",
+        "先查阅口径手册确认运费的定义，再计算 2024Q3 的运费，"
+        "并结合对应季度的区域复盘说明主要变化。",
     )
     annotated = annotate_sql_tasks(
         annotated,
-        "先查阅口径手册确认运费的定义，再计算 2024Q3 的运费，并结合对应季度的区域复盘说明主要变化。",
+        "先查阅口径手册确认运费的定义，再计算 2024Q3 的运费，"
+        "并结合对应季度的区域复盘说明主要变化。",
     )
     doc_tasks = [task for task in annotated if task.tool_type == "doc"]
     sql_task = next(task for task in annotated if task.tool_type == "sql")
@@ -408,6 +411,31 @@ def test_sql_hybrid_plan_annotates_quarterly_review_filter() -> None:
     assert "不要按区域、季度或品类分组" in sql_task.description
     review = next(task for task in doc_tasks if task.doc_type == "quarterly_review")
     assert review.fiscal_period == "2024Q3"
+
+
+def test_sql_dimension_query_forces_group_by() -> None:
+    tasks = [SubTask(id="T1", description="分析区域经营表现", tool_type="sql")]
+    annotated = annotate_sql_tasks(
+        tasks,
+        "结合口径手册和销售数据，分析区域经营表现并给出图表",
+    )
+    assert "按区域维度 GROUP BY" in annotated[0].description
+    assert "salesterritory.name" in annotated[0].description
+
+
+def test_planner_merges_duplicate_sandbox_tasks() -> None:
+    tasks = [
+        SubTask(id="T1", description="查询区域销售", tool_type="sql"),
+        SubTask(id="T2", description="计算区域指标", tool_type="sandbox", deps=["T1"]),
+        SubTask(id="T3", description="绘制区域图表", tool_type="sandbox", deps=["T1"]),
+        SubTask(id="T4", description="生成报告", tool_type="sandbox", deps=["T2", "T3"]),
+    ]
+    merged = merge_sandbox_tasks(tasks)
+    sandboxes = [task for task in merged if task.tool_type == "sandbox"]
+    assert len(sandboxes) == 1
+    assert sandboxes[0].id == "T2"
+    assert "可视化出图" in sandboxes[0].description
+    assert "T3" not in {task.id for task in merged}
 
 
 def test_sql_hybrid_doc_worker_passes_doc_type_and_period(tmp_path: Path) -> None:

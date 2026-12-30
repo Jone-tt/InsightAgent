@@ -11,13 +11,14 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from psycopg.rows import dict_row
 
 from eval.configs import MODES, EvaluationPricing, ModeConfig
 from eval.dataset.schema import GoldenCase
 from eval.judges import AutomaticJudge, EvaluationResult
-from packages.agent_core.graph import build_agent_graph, graph_config, postgres_checkpointer
+from packages.agent_core.graph import build_agent_graph, graph_config
 from packages.agent_core.nodes.planner import infer_corpus_scope
 from packages.agent_core.nodes.router import heuristic_route, safety_refusal_reason
 from packages.agent_core.runtime import AgentHooks, NodeServices, parse_json_object
@@ -231,13 +232,25 @@ Schema:
         }
 
 
+def _evaluation_decision(kind: str, choices: dict[str, Any]) -> dict[str, Any]:
+    if kind == "plan_confirmation":
+        if "action" in choices or "selected_terms" in choices or "selected_definitions" in choices:
+            return dict(choices)
+        return {"action": "continue", "selected_terms": dict(choices)}
+    if kind == "high_cost_sql":
+        return {"action": "continue"}
+    return {"action": "skip"}
+
+
 class GraphExecutor:
     def __init__(self, services: NodeServices, mode: ModeConfig) -> None:
         self.services = services
         self.mode = mode
 
     async def run(self, case: GoldenCase, thread_id: str) -> dict[str, Any]:
-        async with postgres_checkpointer() as saver:
+        # An evaluation thread never needs to persist across processes. The JSONL
+        # output, not the checkpoint database, is the unit of resumable work.
+        async with InMemorySaver() as saver:
             task_durations: dict[str, float] = {}
             task_started: dict[str, float] = {}
 
@@ -272,12 +285,7 @@ class GraphExecutor:
                 payload = interrupt.value
                 if payload.get("sql"):
                     interrupted_sql = str(payload["sql"])
-                decision = dict(case.hitl_auto_choice)
-                if not decision:
-                    if payload.get("type") == "high_cost_sql":
-                        decision = {"action": "continue"}
-                    else:
-                        decision = {"action": "skip"}
+                decision = _evaluation_decision(payload.get("type", ""), case.hitl_auto_choice)
                 state = await graph.ainvoke(
                     Command(resume=decision),
                     config=config,
@@ -459,7 +467,7 @@ async def run_mode(
     final_ids = _completed_case_ids(output_path)
     if len(final_ids) != len(cases):
         raise RuntimeError(f"{mode.name}: expected {len(cases)} results, got {len(final_ids)}")
-    print(f"{mode.name}: PASS (results={len(final_ids)})")
+    print(f"{mode.name}: completed (results={len(final_ids)})")
 
 
 async def run(args: argparse.Namespace) -> None:

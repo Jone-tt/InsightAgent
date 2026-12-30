@@ -40,6 +40,20 @@ def test_concurrent_resume_consumes_token_once() -> None:
     asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
 
 
+def test_cancel_endpoint_reports_backend_cancellation(monkeypatch) -> None:
+    monkeypatch.setattr(api_main, "cancel_agent", lambda thread_id: thread_id == "running")
+
+    async def run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post("/api/chat/cancel", json={"thread_id": "running"})
+        assert response.status_code == 200
+        assert response.json() == {"thread_id": "running", "cancelled": True}
+
+    asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
+
+
 def test_artifact_path_traversal_is_rejected() -> None:
     async def run() -> None:
         async with httpx.AsyncClient(

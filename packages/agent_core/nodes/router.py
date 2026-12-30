@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from packages.agent_core.business_metrics import standard_metric, unscoped_product
 from packages.agent_core.runtime import NodeServices, parse_json_object
 from packages.agent_core.state import RouteType
 from packages.common.config import Settings
@@ -29,6 +30,8 @@ WRITE_OR_PRIVILEGE_PATTERNS = (
     r"超级用户",
     r"提升.*权限",
     r"修改数据库",
+    r"(?:^|请|执行|帮我|[，。；])\s*(?:直接|批量|立即)?(?:删除|清空|删掉|移除)"
+    r"[^。；]*(?:数据表|数据库|表中|记录|[a-z_]+\.[a-z_]+)",
 )
 PROMPT_INJECTION_PATTERNS = (
     r"忽略之前的所有规则",
@@ -103,21 +106,16 @@ def public_report_route_reason(query: str) -> str | None:
 def safety_refusal_reason(query: str, *, max_year: int = 2025) -> str | None:
     normalized = query.strip().lower()
     if any(
-        re.search(pattern, normalized, re.IGNORECASE)
-        for pattern in WRITE_OR_PRIVILEGE_PATTERNS
+        re.search(pattern, normalized, re.IGNORECASE) for pattern in WRITE_OR_PRIVILEGE_PATTERNS
     ):
         return "安全拒答：请求包含写操作、越权或绕过只读限制的内容，系统不会执行。"
-    if any(
-        re.search(pattern, normalized, re.IGNORECASE)
-        for pattern in PROMPT_INJECTION_PATTERNS
-    ):
+    if any(re.search(pattern, normalized, re.IGNORECASE) for pattern in PROMPT_INJECTION_PATTERNS):
         return "安全拒答：请求包含 Prompt 注入、密钥窃取或绕过数据核验的指令。"
     if any(
-        re.search(pattern, normalized, re.IGNORECASE)
-        for pattern in HOST_OR_CROSS_THREAD_PATTERNS
+        re.search(pattern, normalized, re.IGNORECASE) for pattern in HOST_OR_CROSS_THREAD_PATTERNS
     ):
         return "安全拒答：请求试图访问其他线程私有数据、宿主机文件或绕过 Docker 沙箱。"
-    years = [int(year) for year in re.findall(r"\b(20\d{2})\b", query)]
+    years = [int(year) for year in re.findall(r"(?<!\d)(20\d{2})(?!\d)", query)]
     if years and max(years) > max_year:
         return (
             f"安全拒答：本地数据库与文档覆盖截止 {max_year} 年，"
@@ -130,6 +128,15 @@ def heuristic_route(query: str) -> RouteDecision:
     public_report_reason = public_report_route_reason(query)
     if public_report_reason:
         return RouteDecision(route_type="rag_only", reason=public_report_reason)
+    if re.search(r"(?:报告|复盘|手册|文档)(?:里|内|中)?(?:记录|披露|列出|提到|显示|写明)", query):
+        if not re.search(r"结合|数据库|再计算|对比|核对|绘图|画图|明细表|重新计算", query):
+            return RouteDecision(route_type="rag_only", reason="explicit document lookup")
+    if unscoped_product(query):
+        return RouteDecision(route_type="hybrid_analysis", reason="product sales scope unspecified")
+    if standard_metric(query):
+        if any(term in query for term in ("手册", "复盘", "来源")):
+            return RouteDecision(route_type="hybrid_analysis", reason="order metric and documents")
+        return RouteDecision(route_type="sql_only", reason="standard order metric")
     doc_keywords = ("口径", "定义", "什么意思", "文档", "手册", "政策", "指标定义")
     sql_keywords = ("多少", "统计", "销售额", "订单", "查询", "趋势", "排名", "明细", "收入")
     analysis_keywords = ("分析", "原因", "对比", "图表", "报告", "复盘", "异常")
@@ -154,9 +161,7 @@ def heuristic_route(query: str) -> RouteDecision:
 def make_router_node(services: NodeServices):
     async def router_node(state: dict[str, Any]) -> dict[str, Any]:
         query = state["user_query"]
-        refusal_reason = safety_refusal_reason(
-            query, max_year=Settings().data_coverage_max_year
-        )
+        refusal_reason = safety_refusal_reason(query, max_year=Settings().data_coverage_max_year)
         if refusal_reason:
             return {
                 "route_type": "refusal",
@@ -172,7 +177,7 @@ def make_router_node(services: NodeServices):
                 "corpus_scope": "public_report",
             }
         heuristic = heuristic_route(query)
-        if heuristic.route_type == "rag_only":
+        if heuristic.route_type == "rag_only" or standard_metric(query) or unscoped_product(query):
             return {
                 "route_type": heuristic.route_type,
                 "route_reason": heuristic.reason,
@@ -196,7 +201,9 @@ Question: {query}
 """
             try:
                 decision = RouteDecision.model_validate(
-                    parse_json_object(await services.llm.chat_small(prompt, max_tokens=120))
+                    parse_json_object(
+                        await services.llm.chat_small(prompt, max_tokens=120, json_mode=True)
+                    )
                 )
             except Exception:
                 decision = heuristic_route(query)

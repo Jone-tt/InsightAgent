@@ -121,7 +121,7 @@ def test_hardened_sandbox_normal_analysis_and_cleanup() -> None:
                         "fig, ax = plt.subplots()\n"
                         'ax.plot(df["n"], df["double_value"])\n'
                         'ax.set_title("中文沙箱图表")\n'
-                        'save_chart(fig, "demo")\n'
+                        'save_chart(fig, "demo.png")\n'
                         'print("ANALYSIS_OK")'
                     ),
                     "input_artifacts": [artifact["artifact"]["path"]],

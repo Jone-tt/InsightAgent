@@ -1,10 +1,13 @@
-export type RouteType = "rag_only" | "sql_only" | "hybrid_analysis";
+export type RouteType = "rag_only" | "sql_only" | "hybrid_analysis" | "refusal";
 
 export interface PlanTask {
   id: string;
   description: string;
   tool_type: "doc" | "sql" | "sandbox";
   deps: string[];
+  corpus_scope?: string;
+  doc_type?: string | null;
+  fiscal_period?: string | null;
 }
 
 export interface AmbiguousTerm {
@@ -33,7 +36,7 @@ export interface SseEvent {
     sql?: string;
     estimated_cost?: number;
     estimated_rows?: number;
-    tool_type?: "sql" | "sandbox";
+    tool_type?: "doc" | "sql" | "sandbox";
     error?: string;
     error_fingerprint?: string;
     task_id?: string;
@@ -42,6 +45,10 @@ export interface SseEvent {
   citations?: Array<Record<string, unknown>>;
   chart_paths?: Array<{ task_id: string; path: string }>;
   verification_mismatches?: Array<Record<string, unknown>>;
+  calc_results_json?: Array<Record<string, unknown>>;
+  task_status?: Record<string, string>;
+  retry_counts?: Record<string, number>;
+  current_node?: string;
   output?: Record<string, unknown>;
   error?: string;
   message?: string;
@@ -53,6 +60,7 @@ export interface ResumeResponse {
   verification_mismatches: Array<Record<string, unknown>>;
   chart_paths: Array<{ task_id: string; path: string }>;
   citations: Array<Record<string, unknown>>;
+  calc_results_json: Array<Record<string, unknown>>;
   pending_interrupt?: {
     resume_token: string;
     payload: SseEvent["payload"];

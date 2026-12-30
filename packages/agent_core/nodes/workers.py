@@ -9,6 +9,7 @@ from typing import Any
 import pyarrow.parquet as pq
 from langgraph.errors import GraphInterrupt
 
+from packages.agent_core.business_metrics import check_order_grain, standard_metric_sql
 from packages.agent_core.nodes.hitl_gates import high_cost_sql_gate, manual_recovery_gate
 from packages.agent_core.nodes.planner import infer_corpus_scope, infer_fiscal_period
 from packages.agent_core.runtime import NodeServices, parse_json_object
@@ -60,9 +61,10 @@ async def _crag_scores(
 ) -> list[float]:
     if not services.ablation.enable_crag or not results:
         return [1.0] * len(results)
-    documents = [
-        f"{index}: {item.get('content_raw', '')[:1200]}" for index, item in enumerate(results)
-    ]
+    documents = []
+    for index, item in enumerate(results):
+        text = re.sub(r"[ \t]+", " ", item.get("content_raw", ""))
+        documents.append(f"{index}: {text[:1500]}")
     prompt = f"""Rate each document's relevance to the query from 0 to 1.
 Return JSON only: {{"scores":[...]}} with exactly {len(results)} numbers in document order.
 Query: {query}
@@ -70,7 +72,9 @@ Documents:
 {chr(10).join(documents)}
 """
     try:
-        payload = parse_json_object(await services.llm.chat_small(prompt, max_tokens=200))
+        payload = parse_json_object(
+            await services.llm.chat_small(prompt, max_tokens=200, json_mode=True)
+        )
         scores = [float(score) for score in payload.get("scores", [])]
         if len(scores) < len(results):
             scores.extend([0.0] * (len(results) - len(scores)))
@@ -86,7 +90,9 @@ Original query: {query}
 """
     try:
         return str(
-            parse_json_object(await services.llm.chat_small(prompt, max_tokens=160))["query"]
+            parse_json_object(
+                await services.llm.chat_small(prompt, max_tokens=160, json_mode=True)
+            )["query"]
         )
     except Exception:
         return query + " 定义 口径 原文"
@@ -121,13 +127,17 @@ unit (raw|ratio|pct_point|currency), source_doc_id, source_page, and date_field.
 date_field must be the exact database column used for time filtering, such as orderdate or
 shipdate. Use null when the evidence does not state a date field. For AdventureWorks quarterly
 metrics, use orderdate unless the evidence explicitly states shipdate.
+Only extract definitions of the requested metrics. Keep each definition to one formula.
 Do not invent definitions.
+Question: {user_query}
 
 Evidence:
 {context}
 """
     try:
-        payload = parse_json_object(await services.llm.chat_small(prompt, max_tokens=900))
+        payload = parse_json_object(
+            await services.llm.chat_small(prompt, max_tokens=900, json_mode=True)
+        )
         definitions = []
         for index, item in enumerate(payload.get("definitions", [])):
             if not isinstance(item, dict) or not item.get("metric") or not item.get("definition"):
@@ -177,17 +187,15 @@ async def perform_doc_task(services: NodeServices, params: WorkerInput) -> dict[
             results = await services.mcp.call_tool("search_docs", search_args)
             hits = list(results.get("results") or [])
             if not hits and doc_type:
-                fallback_args = {key: value for key, value in search_args.items() if key != "doc_type"}
+                fallback_args = {
+                    key: value for key, value in search_args.items() if key != "doc_type"
+                }
                 results = await services.mcp.call_tool("search_docs", fallback_args)
                 hits = list(results.get("results") or [])
             scores = await _crag_scores(services, scoring_query, hits)
-            qualified = [
-                hit for hit, score in zip(hits, scores, strict=True) if score >= threshold
-            ]
+            qualified = [hit for hit, score in zip(hits, scores, strict=True) if score >= threshold]
             qualified_scores = [
-                score
-                for hit, score in zip(hits, scores, strict=True)
-                if score >= threshold
+                score for hit, score in zip(hits, scores, strict=True) if score >= threshold
             ]
             if qualified or attempt >= 2:
                 break
@@ -227,13 +235,16 @@ async def perform_doc_task(services: NodeServices, params: WorkerInput) -> dict[
                 "has_table": bool(hit.get("has_table")),
                 "corpus_scope": hit.get("corpus_scope", scope),
                 "score": float(hit.get("score", 0.0)),
+                "score_source": hit.get("score_source", "rerank"),
                 "crag_score": float(crag_score),
             }
             for hit, crag_score in zip(qualified, qualified_scores, strict=True)
         ]
-        definitions = await _extract_metric_definitions(
-            services, task_id, qualified, params.get("user_query", "")
-        )
+        definitions = []
+        if task_id not in {"direct_doc","DOC_PRODUCT"} and doc_type != "quarterly_review":
+            definitions = await _extract_metric_definitions(
+                services, task_id, qualified, params.get("user_query", "")
+            )
         result = {
             "ok": True,
             "query": query,
@@ -291,13 +302,38 @@ provides them and the task refers to promotions or discounts.
 When comparing an entity with its group average, first aggregate to entity-level rows, then
 compute AVG() OVER (PARTITION BY group) on those entity-level rows. Never compare an entity
 with a group total or with an average computed over raw fact rows.
-For AdventureWorks net sales, derive the amount from UnitPrice, UnitPriceDiscount and OrderQty
-unless the task explicitly names LineTotal.
+AdventureWorks defaults unless expressly overridden:
+- Order amount (订单金额) and net order sales use header.subtotal, excluding freight and tax.
+  Use totaldue only for gross payment including tax and shipping. For product and promotion
+  analysis, calculate line net sales from UnitPrice, UnitPriceDiscount and OrderQty.
+- Use Chinese channel labels 线上/线下 or 有销售代表/无销售代表. When asked for the higher
+  channel return only its label and value.
+- Customer frequency segmentation defaults to '1', '2', '3+' orders. Return segment,
+  customer count and average order count.
+- 产品编号 means product.productnumber. 产品 ID means product.productid.
+- For best/worst period lookups, filter by rank internally and project only the requested
+  period and metric. Include rank only if explicitly requested.
+- For product rankings, use product_name, net_sales and the requested rank. Keep join keys
+  internal unless the user asks for IDs or the category benchmarking rule below applies.
+- For a comparison against category average, include productid, product name, category,
+  net sales, category average, in that order. Join category on subcategory.productcategoryid.
+- Identify each promotion by specialofferid, description only, then the requested amounts.
+- For periods return date_trunc(..., orderdate)::date as ONE period column. Always compute
+  LAG over ALL periods before limiting recent months. Sort recent periods newest first.
+  For a single growth request return only period and fractional growth unless other values
+  are explicitly asked for. Do not expose intermediate columns or unrequested rankings.
+- Use stable English snake_case aliases, e.g. net_sales, sales_share, mom_growth, rn.
+Never sum order header subtotal, freight or tax across raw order detail rows.
+For historical margins, use line net sales and the latest cost effective at orderdate,
+falling back to product.standardcost. Aggregate lines by order before subtracting freight.
+Never substitute SalesYTD or CostYTD for a period. Return rates as fractions, not times 100.
 Date-field rule: when metric definitions specify date_field, use that exact column for every
 date filter. Never substitute shipdate for orderdate. If no date_field is present and the task
 is an internal AdventureWorks quarterly metric, use sales.salesorderheader.orderdate.
 Grouping rule: add GROUP BY only when the user question explicitly asks for a breakdown by
 region, quarter, category, or another dimension. Otherwise return one aggregated total row.
+User-confirmed definitions (take precedence over inferred defaults):
+{json.dumps(params.get("selected_terms") or {}, ensure_ascii=False)}
 Metric definitions:
 {json.dumps(params.get("metric_definitions") or [], ensure_ascii=False)}
 Task: {params["task"]["description"]}
@@ -306,7 +342,9 @@ Schema:
 {json.dumps(schema, ensure_ascii=False)}
 Correction instruction: {instruction}
 """
-    payload = parse_json_object(await services.llm.chat_large(prompt, max_tokens=1200))
+    payload = parse_json_object(
+        await services.llm.chat_large(prompt, max_tokens=1200, json_mode=True)
+    )
     sql = str(payload.get("sql", "")).strip()
     if not sql:
         raise ValueError("model returned empty SQL")
@@ -323,23 +361,35 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
     last_error = ""
     await _hook_start(services, task)
     try:
-        schema_result = await services.mcp.call_tool(
-            "retrieve_schema",
-            {
-                "query": f"{params.get('user_query', '')} {task['description']}",
-                "metric_hints": [
-                    item.get("metric", "") for item in params.get("metric_definitions", [])
-                ],
-                "top_k_tables": 6 if services.ablation.enable_two_stage_schema else 2,
-            },
-        )
-        schema_tables = list(schema_result.get("tables") or [])
-        sql = await _generate_sql(services, params, schema_tables)
-        for attempt in range(retries, 4):
+        if not params.get("selected_terms") and not any(
+            definition.get("date_field") == "shipdate"
+            for definition in params.get("metric_definitions", [])
+        ):
+            sql = standard_metric_sql(params.get("user_query", ""), task["description"]) or ""
+        if not sql:
+            schema_result = await services.mcp.call_tool(
+                "retrieve_schema",
+                {
+                    "query": f"{params.get('user_query', '')} {task['description']}",
+                    "metric_hints": [
+                        item.get("metric", "") for item in params.get("metric_definitions", [])
+                    ],
+                    "top_k_tables": 6 if services.ablation.enable_two_stage_schema else 2,
+                },
+            )
+            schema_tables = list(schema_result.get("tables") or [])
+            sql = await _generate_sql(services, params, schema_tables)
+        manual_retry_used = False
+        for attempt in range(retries, 5):
             try:
                 validation = await services.mcp.call_tool("validate_and_explain_sql", {"sql": sql})
-                if not validation.get("safe"):
+                if (
+                    not validation.get("safe")
+                    or validation.get("valid") is False
+                    or validation.get("error")
+                ):
                     raise ValueError(validation.get("error") or "SQL safety validation failed")
+                check_order_grain(sql, params.get("user_query", ""))
                 if validation.get("high_cost_warning"):
                     decision = await high_cost_sql_gate(
                         {
@@ -373,13 +423,21 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
                     and int((executed.get("artifact") or {}).get("row_count", 0)) > 0
                 ):
                     artifact = executed["artifact"]
+                    start_index = (
+                        max(
+                            _used_metric_indexes(list(params.get("calc_results_json") or [])),
+                            default=0,
+                        )
+                        + 1
+                    )
                     return _completed(
                         task_id,
                         {"ok": True, "artifact": artifact, "sql": sql, "attempts": attempt + 1},
                         linked_schema=schema_tables,
                         artifact_refs=[{"task_id": task_id, **artifact}],
                         calc_results_json=[
-                            {"id": task_id, "task_id": task_id, "type": "artifact", **artifact}
+                            {"id": task_id, "task_id": task_id, "type": "artifact", **artifact},
+                            *_artifact_metric_records(task_id, artifact, start_index=start_index),
                         ],
                         retry_counts={task_id: retries},
                         error_fingerprints={task_id: history},
@@ -417,9 +475,25 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
                         )
                     if decision.get("action") == "modify_sql" and decision.get("sql"):
                         sql = str(decision["sql"])
-                        if attempt < 3:
+                        if attempt < 4:
                             history.clear()
                             continue
+                    if (
+                        decision.get("action") == "retry_with_prompt"
+                        and not manual_retry_used
+                        and str(decision.get("prompt") or "").strip()
+                    ):
+                        manual_retry_used = True
+                        history.clear()
+                        sql = await _generate_sql(
+                            services,
+                            params,
+                            schema_tables,
+                            "User recovery instruction: "
+                            + str(decision["prompt"]).strip()
+                            + f". Previous error: {last_error}",
+                        )
+                        continue
                     return _failed(
                         task_id,
                         last_error,
@@ -429,9 +503,7 @@ async def perform_sql_task(services: NodeServices, params: WorkerInput) -> dict[
                         task_result={"sql": sql},
                     )
                 retries += 1
-                correction = (
-                    f"Previous SQL failed with {fingerprint}: {last_error}. Correct it."
-                )
+                correction = f"Previous SQL failed with {fingerprint}: {last_error}. Correct it."
                 if "no rows" in last_error.lower():
                     correction += (
                         " The query returned zero rows. Re-check join predicates, date filters,"
@@ -491,7 +563,9 @@ Artifacts:
 {json.dumps(artifacts, ensure_ascii=False)}
 Correction: {correction}
 """
-    payload = parse_json_object(await services.llm.chat_large(prompt, max_tokens=1600))
+    payload = parse_json_object(
+        await services.llm.chat_large(prompt, max_tokens=1600, json_mode=True)
+    )
     code = str(payload.get("code", "")).strip()
     if not code:
         raise ValueError("model returned empty Python code")
@@ -525,7 +599,8 @@ async def perform_sandbox_task(services: NodeServices, params: WorkerInput) -> d
         effective_params = {**params, "artifact_refs": artifacts}
         code = await _generate_code(services, effective_params)
         errors: list[dict[str, Any]] = []
-        for attempt in range(retries, 4):
+        manual_retry_used = False
+        for attempt in range(retries, 5):
             result = await services.mcp.call_tool(
                 "run_python_analysis",
                 {
@@ -588,6 +663,22 @@ async def perform_sandbox_task(services: NodeServices, params: WorkerInput) -> d
                     )
                 if decision.get("action") == "modify_code" and decision.get("code"):
                     code = str(decision["code"])
+                    history.clear()
+                    continue
+                if (
+                    decision.get("action") == "retry_with_prompt"
+                    and not manual_retry_used
+                    and str(decision.get("prompt") or "").strip()
+                ):
+                    manual_retry_used = True
+                    history.clear()
+                    code = await _generate_code(
+                        services,
+                        effective_params,
+                        "User recovery instruction: "
+                        + str(decision["prompt"]).strip()
+                        + f". Previous error: {result.get('stderr_tail', '')[-1200:]}",
+                    )
                     continue
                 return _failed(
                     task_id,
@@ -643,6 +734,19 @@ def make_doc_direct_node(services: NodeServices):
             "deps": [],
             "corpus_scope": state.get("corpus_scope", "internal"),
         }
+        if (
+            task["corpus_scope"] == "internal"
+            and re.search("手册|口径", state["user_query"])
+            and not re.search("复盘|报告", state["user_query"])
+        ):
+            task["doc_type"] = "metric_manual"
+        period = infer_fiscal_period(state["user_query"])
+        if (
+            task["corpus_scope"] == "internal"
+            and period
+            and re.search(r"报告|复盘", state["user_query"])
+        ):
+            task.update(doc_type="quarterly_review", fiscal_period=period)
         return await perform_doc_task(services, worker_input_from_state(state, task))
 
     return doc_direct_node
@@ -650,12 +754,28 @@ def make_doc_direct_node(services: NodeServices):
 
 def _metric_unit(column: str) -> str:
     name = column.lower()
-    if any(token in name for token in ("rate", "ratio", "margin", "pct", "percent", "占比")):
+    if any(
+        token in name
+        for token in (
+            "rate",
+            "ratio",
+            "margin",
+            "pct",
+            "percent",
+            "share",
+            "growth",
+            "占比",
+            "增长率",
+            "毛利率",
+            "折扣率",
+        )
+    ):
         return "ratio"
     if any(
         token in name
         for token in (
             "amount",
+            "promo_discount",
             "sales",
             "revenue",
             "freight",
@@ -714,6 +834,38 @@ def _artifact_metric_records(
     }
     records: list[dict[str, Any]] = []
     for row in artifact.get("preview") or []:
+        labels = {key.lower(): str(value) for key, value in row.items() if value is not None}
+        entity = next(
+            (
+                labels[k]
+                for k in (
+                    "territory",
+                    "territory_name",
+                    "region",
+                    "region_name",
+                    "product_name",
+                    "description",
+                    "产品名称",
+                    "product",
+                    "category",
+                    "productline",
+                    "customer_name",
+                    "name",
+                    "区域",
+                    "品类",
+                )
+                if labels.get(k)
+            ),
+            task_id,
+        )
+        period = next(
+            (
+                labels[k]
+                for k in ("period", "fiscal_period", "quarter", "month", "year", "季度")
+                if labels.get(k)
+            ),
+            "unknown",
+        )
         for column, value in row.items():
             if len(records) >= 20 or value is None:
                 continue
@@ -726,9 +878,9 @@ def _artifact_metric_records(
             records.append(
                 {
                     "id": f"M{start_index + len(records)}",
-                    "entity": task_id,
+                    "entity": entity,
                     "metric": column,
-                    "period": "unknown",
+                    "period": period,
                     "value": numeric,
                     "unit": _metric_unit(column),
                     "source_artifact": str(artifact.get("path", "unknown")),
@@ -751,9 +903,9 @@ def make_sql_direct_node(services: NodeServices):
         task_result = result.get("task_results", {}).get("direct_sql") or {}
         artifact = task_result.get("artifact")
         if task_result.get("ok") and artifact:
-            start_index = max(
-                _used_metric_indexes(list(state.get("calc_results_json") or [])), default=0
-            ) + 1
+            start_index = (
+                max(_used_metric_indexes(list(state.get("calc_results_json") or [])), default=0) + 1
+            )
             result["calc_results_json"] = [
                 {"id": "direct_sql", "task_id": "direct_sql", "type": "artifact", **artifact},
                 *_artifact_metric_records("direct_sql", artifact, start_index=start_index),

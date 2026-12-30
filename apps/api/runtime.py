@@ -63,6 +63,15 @@ class TraceStore:
 
 thread_locks = ThreadLockRegistry()
 trace_store = TraceStore()
+active_runs: dict[str, asyncio.Task[Any]] = {}
+
+
+def cancel_agent(thread_id: str) -> bool:
+    task = active_runs.get(thread_id)
+    if task is None or task.done():
+        return False
+    task.cancel()
+    return True
 
 
 @asynccontextmanager
@@ -86,94 +95,113 @@ async def stream_agent(
     message: str,
     ablation: AblationConfig | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    config = ablation or AblationConfig()
-    async with agent_runtime(config) as (graph, _saver):
-        run_config = graph_config(thread_id)
-        try:
-            async for event in graph.astream_events(
-                initial_agent_state(thread_id, message, config),
-                config=run_config,
-                version="v2",
-            ):
-                name = event.get("name", "")
-                if name not in {
-                    "router",
-                    "planner",
-                    "hitl_plan",
-                    "dispatcher",
-                    "doc_direct",
-                    "sql_direct",
-                    "doc_worker",
-                    "sql_worker",
-                    "sandbox_worker",
-                    "synthesize",
-                    "verifier",
-                    "patcher",
-                    "degrade",
-                }:
-                    if event["event"] == "on_chat_model_stream":
-                        chunk = event.get("data", {}).get("chunk")
-                        content = getattr(chunk, "content", "")
-                        if isinstance(content, str) and content:
-                            yield {"type": "token", "content": content}
-                    continue
+    run_task = asyncio.current_task()
+    if run_task is not None:
+        active_runs[thread_id] = run_task
+    try:
+        config = ablation or AblationConfig()
+        async with agent_runtime(config) as (graph, _saver):
+            run_config = graph_config(thread_id)
+            try:
+                async for event in graph.astream_events(
+                    initial_agent_state(thread_id, message, config),
+                    config=run_config,
+                    version="v2",
+                ):
+                    name = event.get("name", "")
+                    if name not in {
+                        "router",
+                        "planner",
+                        "hitl_plan",
+                        "dispatcher",
+                        "doc_direct",
+                        "sql_direct",
+                        "doc_worker",
+                        "sql_worker",
+                        "sandbox_worker",
+                        "synthesize",
+                        "verifier",
+                        "patcher",
+                        "degrade",
+                    }:
+                        if event["event"] == "on_chat_model_stream":
+                            chunk = event.get("data", {}).get("chunk")
+                            content = getattr(chunk, "content", "")
+                            if isinstance(content, str) and content:
+                                yield {"type": "token", "content": content}
+                        continue
 
-                task = event.get("data", {}).get("input", {}).get("task", {})
-                key = f"{name}:{task.get('id', name)}"
-                if event["event"] == "on_chain_start":
-                    trace_store.start(thread_id, key)
-                    yield {"type": "node_start", "node": name, "task_id": task.get("id")}
-                elif event["event"] == "on_chain_stream":
-                    chunk = event.get("data", {}).get("chunk", {})
-                    if name == "router":
+                    task = event.get("data", {}).get("input", {}).get("task", {})
+                    key = f"{name}:{task.get('id', name)}"
+                    if event["event"] == "on_chain_start":
+                        trace_store.start(thread_id, key)
+                        yield {"type": "node_start", "node": name, "task_id": task.get("id")}
+                    elif event["event"] == "on_chain_stream":
+                        chunk = event.get("data", {}).get("chunk", {})
+                        if name == "router":
+                            yield {
+                                "type": "route_decided",
+                                "route_type": chunk.get("route_type"),
+                                "reason": chunk.get("route_reason"),
+                            }
+                        elif name == "planner":
+                            yield {
+                                "type": "plan_created",
+                                "plan": chunk.get("plan", []),
+                                "ambiguous_terms": chunk.get("ambiguous_terms", []),
+                                "plan_repaired": chunk.get("plan_repaired", False),
+                            }
+                        elif name == "verifier":
+                            yield {
+                                "type": "verification_status",
+                                "passed": bool(chunk.get("final_report")),
+                                "mismatches": chunk.get("verification_mismatches", []),
+                            }
+                    elif event["event"] == "on_chain_end":
+                        trace_store.end(thread_id, key)
                         yield {
-                            "type": "route_decided",
-                            "route_type": chunk.get("route_type"),
-                            "reason": chunk.get("route_reason"),
+                            "type": "node_end",
+                            "node": name,
+                            "task_id": task.get("id"),
+                            "output": event.get("data", {}).get("output", {}),
                         }
-                    elif name == "planner":
-                        yield {
-                            "type": "plan_created",
-                            "plan": chunk.get("plan", []),
-                            "ambiguous_terms": chunk.get("ambiguous_terms", []),
-                            "plan_repaired": chunk.get("plan_repaired", False),
-                        }
-                    elif name == "verifier":
-                        yield {
-                            "type": "verification_status",
-                            "passed": bool(chunk.get("final_report")),
-                            "mismatches": chunk.get("verification_mismatches", []),
-                        }
-                elif event["event"] == "on_chain_end":
-                    trace_store.end(thread_id, key)
+
+                state = await graph.aget_state(run_config)
+                interrupts = [interrupt for task in state.tasks for interrupt in task.interrupts]
+                if interrupts:
+                    interrupt = interrupts[0]
                     yield {
-                        "type": "node_end",
-                        "node": name,
-                        "task_id": task.get("id"),
-                        "output": event.get("data", {}).get("output", {}),
+                        "type": "hitl_interrupt",
+                        "resume_token": interrupt.id,
+                        "payload": interrupt.value,
                     }
-
-            state = await graph.aget_state(run_config)
-            interrupts = [interrupt for task in state.tasks for interrupt in task.interrupts]
-            if interrupts:
-                interrupt = interrupts[0]
-                yield {
-                    "type": "hitl_interrupt",
-                    "resume_token": interrupt.id,
-                    "payload": interrupt.value,
-                }
+                    return
+                values = state.values
+                if values.get("final_report"):
+                    yield {
+                        "type": "final_report",
+                        "report": values["final_report"],
+                        "citations": values.get("citations", []),
+                        "chart_paths": values.get("chart_paths", []),
+                        "verification_mismatches": values.get("verification_mismatches", []),
+                        "task_status": values.get("task_status", {}),
+                        "retry_counts": values.get("retry_counts", {}),
+                        "calc_results_json": values.get("calc_results_json", []),
+                        "current_node": "completed",
+                    }
+                    yield {
+                        "type": "done",
+                        "task_status": values.get("task_status", {}),
+                        "retry_counts": values.get("retry_counts", {}),
+                        "current_node": "completed",
+                    }
+            except asyncio.CancelledError:
                 return
-            values = state.values
-            if values.get("final_report"):
-                yield {
-                    "type": "final_report",
-                    "report": values["final_report"],
-                    "citations": values.get("citations", []),
-                    "chart_paths": values.get("chart_paths", []),
-                    "verification_mismatches": values.get("verification_mismatches", []),
-                }
-        except Exception as exc:
-            yield {"type": "error", "error": type(exc).__name__, "message": str(exc)}
+            except Exception as exc:
+                yield {"type": "error", "error": type(exc).__name__, "message": str(exc)}
+    finally:
+        if run_task is not None and active_runs.get(thread_id) is run_task:
+            active_runs.pop(thread_id, None)
 
 
 async def resume_agent(
@@ -181,16 +209,23 @@ async def resume_agent(
     resume_token: str,
     user_decision: dict[str, Any],
 ) -> dict[str, Any]:
-    async with agent_runtime() as (graph, _saver):
-        run_config = graph_config(thread_id)
-        state = await graph.aget_state(run_config)
-        pending = [interrupt for task in state.tasks for interrupt in task.interrupts]
-        if not any(interrupt.id == resume_token for interrupt in pending):
-            raise ValueError("resume_token does not match the pending checkpoint interrupt")
-        return await graph.ainvoke(
-            Command(resume=user_decision),
-            config=run_config,
-        )
+    run_task = asyncio.current_task()
+    if run_task is not None:
+        active_runs[thread_id] = run_task
+    try:
+        async with agent_runtime() as (graph, _saver):
+            run_config = graph_config(thread_id)
+            state = await graph.aget_state(run_config)
+            pending = [interrupt for task in state.tasks for interrupt in task.interrupts]
+            if not any(interrupt.id == resume_token for interrupt in pending):
+                raise ValueError("resume_token does not match the pending checkpoint interrupt")
+            return await graph.ainvoke(
+                Command(resume=user_decision),
+                config=run_config,
+            )
+    finally:
+        if run_task is not None and active_runs.get(thread_id) is run_task:
+            active_runs.pop(thread_id, None)
 
 
 def cleanup_expired_workspaces(
@@ -229,5 +264,10 @@ def read_metrics(thread_id: str) -> list[dict[str, Any]]:
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(payload, list):
-            metrics.extend(item for item in payload if isinstance(item, dict))
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                normalized = dict(item)
+                normalized.setdefault("id", normalized.get("metric_id"))
+                metrics.append(normalized)
     return metrics

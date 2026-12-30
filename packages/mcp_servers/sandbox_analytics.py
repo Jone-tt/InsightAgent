@@ -18,6 +18,91 @@ from packages.mcp_servers.sql_safety import normalize_error_fingerprint
 
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 RUNTIME_PATH = Path(__file__).with_name("sandbox_runtime.py")
+PLOT_STYLE = r'''
+from matplotlib import cycler
+from matplotlib.ticker import FuncFormatter, ScalarFormatter
+
+plt.rcParams.update({
+    "figure.figsize": (8, 4.5),
+    "figure.dpi": 120,
+    "savefig.dpi": 150,
+    "font.size": 10,
+    "axes.titlesize": 13,
+    "axes.titleweight": "bold",
+    "axes.labelsize": 10,
+    "axes.prop_cycle": cycler(color=["#0F766E", "#2563EB", "#D97706", "#7C3AED", "#DC2626"]),
+    "axes.edgecolor": "#CBD5E1",
+    "axes.linewidth": 0.8,
+    "xtick.color": "#475569",
+    "ytick.color": "#475569",
+    "text.color": "#0F172A",
+    "axes.labelcolor": "#334155",
+})
+
+
+def _insight_tick(value, _position):
+    absolute = abs(value)
+    if absolute >= 1e8:
+        return f"{value / 1e8:.1f}亿"
+    if absolute >= 1e4:
+        return f"{value / 1e4:.1f}万"
+    return f"{value:,.0f}"
+
+
+def _insight_bar_label(value):
+    absolute = abs(value)
+    if absolute >= 1e8:
+        return f"{value / 1e8:.2f}亿"
+    if absolute >= 1e4:
+        return f"{value / 1e4:.2f}万"
+    return f"{value:,.2f}"
+
+
+def _insight_numeric_label(text):
+    try:
+        float(text.replace(",", "").replace("−", "-"))
+        return True
+    except ValueError:
+        return False
+
+
+_original_save_chart = save_chart
+
+
+def save_chart(fig, name):
+    for ax in fig.axes:
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.grid(axis="y", color="#E2E8F0", linestyle="--", linewidth=0.7, alpha=0.85)
+        ax.set_axisbelow(True)
+        for axis in (ax.xaxis, ax.yaxis):
+            formatter = axis.get_major_formatter()
+            if isinstance(formatter, ScalarFormatter):
+                try:
+                    formatter.set_scientific(False)
+                    formatter.set_useOffset(False)
+                except Exception:
+                    pass
+            labels = [
+                label.get_text() for label in axis.get_ticklabels() if label.get_text().strip()
+            ]
+            if (
+                not isinstance(formatter, FuncFormatter)
+                and (not labels or all(_insight_numeric_label(label) for label in labels))
+            ):
+                axis.set_major_formatter(FuncFormatter(_insight_tick))
+        for container in ax.containers:
+            try:
+                labels = [_insight_bar_label(bar.get_height()) for bar in container]
+                ax.bar_label(container, labels=labels, padding=3, fontsize=8, color="#334155")
+            except (TypeError, ValueError, AttributeError):
+                pass
+        x_labels = [label.get_text() for label in ax.get_xticklabels() if label.get_text().strip()]
+        if len(x_labels) >= 6 and any(not _insight_numeric_label(label) for label in x_labels):
+            plt.setp(ax.get_xticklabels(), rotation=25, ha="right")
+    fig.tight_layout()
+    return _original_save_chart(fig, name)
+'''
 
 
 class RunPythonAnalysisInput(BaseModel):
@@ -111,7 +196,12 @@ def _prepare_workspace(params: RunPythonAnalysisInput) -> tuple[Path, Path, Path
     script_path = run_dir / "script.py"
     runtime = RUNTIME_PATH.read_text(encoding="utf-8")
     script_path.write_text(
-        runtime + "\n\n# User analysis code\n" + params.code + "\n\n_flush_metrics()\n",
+        runtime
+        + "\n\n# InsightAgent chart theme\n"
+        + PLOT_STYLE
+        + "\n\n# User analysis code\n"
+        + params.code
+        + "\n\n_flush_metrics()\n",
         encoding="utf-8",
     )
     if os.name != "nt":

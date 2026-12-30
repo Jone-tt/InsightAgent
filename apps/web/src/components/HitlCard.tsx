@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { SseEvent } from "../types";
+import type { PlanTask, SseEvent } from "../types";
+import { PlanConfirmation } from "./PlanConfirmation";
 
 interface Props {
   event: SseEvent;
@@ -10,9 +11,11 @@ interface Props {
 export function HitlCard({ event, loading, onSubmit }: Props) {
   const payload = event.payload;
   const [selected, setSelected] = useState<Record<string, string>>({});
-  const [planText, setPlanText] = useState("");
+  const [planTasks, setPlanTasks] = useState<PlanTask[]>([]);
+  const [planValid, setPlanValid] = useState(true);
   const [action, setAction] = useState("continue");
   const [correction, setCorrection] = useState("");
+  const [retryPrompt, setRetryPrompt] = useState("");
 
   useEffect(() => {
     if (payload?.type === "plan_confirmation") {
@@ -21,7 +24,9 @@ export function HitlCard({ event, loading, onSubmit }: Props) {
           (payload.ambiguous_terms ?? []).map((term) => [term.term, term.candidates[0] ?? ""]),
         ),
       );
-      setPlanText(JSON.stringify(payload.plan ?? [], null, 2));
+      const nextPlan = (payload.plan ?? []) as PlanTask[];
+      setPlanTasks(nextPlan);
+      setPlanValid(true);
       setAction("continue");
     } else if (payload?.type === "high_cost_sql") {
       setAction("continue");
@@ -29,6 +34,7 @@ export function HitlCard({ event, loading, onSubmit }: Props) {
     } else {
       setAction(payload?.tool_type === "sandbox" ? "modify_code" : "modify_sql");
       setCorrection("");
+      setRetryPrompt("");
     }
   }, [payload]);
 
@@ -36,16 +42,8 @@ export function HitlCard({ event, loading, onSubmit }: Props) {
 
   const submit = () => {
     if (payload.type === "plan_confirmation") {
-      let plan: unknown;
-      if (planText.trim()) {
-        try {
-          plan = JSON.parse(planText);
-        } catch {
-          window.alert("执行计划不是合法 JSON，请修正后再提交。");
-          return;
-        }
-      }
-      onSubmit({ action: "continue", selected_terms: selected, plan });
+      if (!planValid || !planTasks.length || planTasks.some(t => !t.description.trim())) return;
+      onSubmit({ action: "continue", selected_terms: selected, plan: planTasks });
       return;
     }
     if (payload.type === "high_cost_sql") {
@@ -70,13 +68,17 @@ export function HitlCard({ event, loading, onSubmit }: Props) {
           !
         </span>
         <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-amber-700">Human in the loop</p>
+          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-amber-700">等待确认</p>
           <h3 className="font-semibold text-amber-950">
             {payload.type === "plan_confirmation"
               ? "请确认指标口径与执行计划"
               : payload.type === "high_cost_sql"
                 ? "高成本 SQL 需要你的授权"
-                : "任务自愈已熔断，需要人工决策"}
+                : payload.tool_type === "sandbox"
+                  ? "可视化图表生成遇到异常，已暂停自动重试"
+                  : payload.tool_type === "sql"
+                    ? "数据查询遇到异常，已暂停自动重试"
+                    : "文档检索遇到异常，已暂停自动重试"}
           </h3>
         </div>
       </div>
@@ -111,14 +113,11 @@ export function HitlCard({ event, loading, onSubmit }: Props) {
                 </div>
               </div>
             ))}
-            <details className="rounded-xl border border-amber-200 bg-white p-4">
-              <summary className="cursor-pointer text-sm font-semibold text-slate-700">查看 / 修改执行计划</summary>
-              <textarea
-                className="mt-3 h-44 w-full rounded-lg border border-slate-200 p-3 font-mono text-xs"
-                value={planText}
-                onChange={(event) => setPlanText(event.target.value)}
-              />
-            </details>
+            <PlanConfirmation
+              plan={planTasks}
+              onChange={setPlanTasks}
+              onValidityChange={setPlanValid}
+            />
           </>
         )}
 
@@ -166,75 +165,119 @@ export function HitlCard({ event, loading, onSubmit }: Props) {
         )}
 
         {payload.type === "manual_recovery" && (
-          <>
-            <pre className="max-h-40 overflow-auto rounded-lg bg-slate-900 p-4 text-xs text-slate-100">
-              {payload.error}
-            </pre>
-            <p className="font-mono text-xs text-amber-800">{payload.error_fingerprint}</p>
-            <div className="flex flex-wrap gap-2">
-              {payload.tool_type === "sandbox" ? (
-                <>
-                  <label className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm">
-                    <input
-                      type="radio"
-                      className="mr-2"
-                      checked={action === "modify_code"}
-                      onChange={() => setAction("modify_code")}
-                    />
-                    提供修正代码
-                  </label>
-                  <label className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm">
-                    <input
-                      type="radio"
-                      className="mr-2"
-                      checked={action === "skip"}
-                      onChange={() => setAction("skip")}
-                    />
-                    跳过分支
-                  </label>
-                </>
-              ) : (
-                <>
-                  <label className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm">
-                    <input
-                      type="radio"
-                      className="mr-2"
-                      checked={action === "modify_sql"}
-                      onChange={() => setAction("modify_sql")}
-                    />
-                    提供修正 SQL
-                  </label>
-                  <label className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm">
-                    <input
-                      type="radio"
-                      className="mr-2"
-                      checked={action === "skip"}
-                      onChange={() => setAction("skip")}
-                    />
-                    跳过分支
-                  </label>
-                </>
-              )}
+          <div className="space-y-4">
+            <div className="rounded-xl border border-amber-200 bg-white p-4 text-sm leading-6 text-slate-600">
+              {payload.tool_type === "sandbox"
+                ? "图表生成任务已暂停。已完成的 SQL 取数与数据结果会保留，你可以跳过图表直接生成文字与数据报告，或补充调整建议后重试。"
+                : payload.tool_type === "sql"
+                  ? "数据查询任务已暂停。你可以跳过该分支继续生成报告，或补充调整建议后重试。"
+                  : "文档检索任务已暂停。你可以跳过该分支继续生成报告。"}
             </div>
-            {(action === "modify_code" || action === "modify_sql") && (
-              <textarea
-                className="h-40 w-full rounded-lg border border-slate-200 p-3 font-mono text-xs"
-                placeholder={action === "modify_code" ? "输入修正后的 Python 代码" : "输入修正后的 SQL"}
-                value={correction}
-                onChange={(event) => setCorrection(event.target.value)}
-              />
+
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => onSubmit({ action: "skip" })}
+              className="w-full rounded-xl bg-teal-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {payload.tool_type === "sandbox"
+                ? "跳过图表，直接生成报告"
+                : "跳过当前任务，直接生成报告"}
+            </button>
+
+            {payload.tool_type !== "doc" && (
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <label className="text-sm font-semibold text-ink" htmlFor="retry-prompt">
+                  补充自然语言提示重试
+                </label>
+                <p className="mt-1 text-xs text-slate-500">
+                  无需编写代码，例如：改用简单柱状图展示前 5 个区域。
+                </p>
+                <textarea
+                  id="retry-prompt"
+                  className="mt-3 h-24 w-full resize-none rounded-lg border border-slate-200 p-3 text-sm"
+                  placeholder="输入调整建议，如：改用简单柱状图展示前 5 个区域"
+                  value={retryPrompt}
+                  onChange={(event) => setRetryPrompt(event.target.value)}
+                />
+                <button
+                  type="button"
+                  disabled={loading || !retryPrompt.trim()}
+                  onClick={() =>
+                    onSubmit({
+                      action: "retry_with_prompt",
+                      prompt: retryPrompt.trim(),
+                    })
+                  }
+                  className="mt-3 w-full rounded-lg border border-teal-200 bg-teal-50 px-4 py-2.5 text-sm font-semibold text-teal-800 transition hover:bg-teal-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  按提示重新执行
+                </button>
+              </div>
             )}
-          </>
+
+            <details className="rounded-xl border border-slate-200 bg-white p-4">
+              <summary className="cursor-pointer text-sm font-semibold text-slate-700">
+                高级调试：查看错误日志 / 手动输入代码
+              </summary>
+              <div className="mt-4 space-y-3">
+                <pre className="max-h-56 overflow-auto rounded-lg bg-slate-900 p-4 text-xs leading-5 text-slate-100">
+                  {payload.error}
+                </pre>
+                <p className="break-all font-mono text-[11px] text-amber-700">
+                  {payload.error_fingerprint}
+                </p>
+                {payload.tool_type !== "doc" && (
+                  <>
+                    <textarea
+                      className="h-40 w-full rounded-lg border border-slate-200 p-3 font-mono text-xs"
+                      placeholder={
+                        payload.tool_type === "sandbox"
+                          ? "输入修正后的 Python 代码"
+                          : "输入修正后的 SQL"
+                      }
+                      value={correction}
+                      onChange={(event) => setCorrection(event.target.value)}
+                    />
+                    <button
+                      type="button"
+                      disabled={loading || !correction.trim()}
+                      onClick={() =>
+                        onSubmit({
+                          action: payload.tool_type === "sandbox" ? "modify_code" : "modify_sql",
+                          ...(payload.tool_type === "sandbox"
+                            ? { code: correction }
+                            : { sql: correction }),
+                        })
+                      }
+                      className="w-full rounded-lg bg-slate-800 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      应用手动修正并重试
+                    </button>
+                  </>
+                )}
+              </div>
+            </details>
+          </div>
         )}
 
-        <button
-          type="button"
-          disabled={loading}
-          onClick={submit}
-          className="w-full rounded-xl bg-ink px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {loading ? "正在写入 Checkpoint…" : "确认并继续"}
-        </button>
+        {payload.type === "plan_confirmation" && (
+          <button type="button" className="nav-link" disabled={loading}
+            onClick={() => onSubmit({ action: "cancel" })}>
+            取消计划并返回编辑
+          </button>
+        )}
+        {payload.type !== "manual_recovery" && (
+          <button
+            type="button"
+            disabled={loading || (payload.type === "plan_confirmation" &&
+              (!planValid || !planTasks.length || planTasks.some(t => !t.description.trim())))}
+            onClick={submit}
+            className="w-full rounded-xl bg-ink px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {loading ? "正在提交…" : "确认并继续"}
+          </button>
+        )}
       </div>
     </div>
   );

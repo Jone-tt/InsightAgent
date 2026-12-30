@@ -113,3 +113,23 @@ def test_parse_rerank_response_ignores_invalid_rows() -> None:
     )
     assert len(results) == 1
     assert results[0].index == 2
+
+
+@pytest.mark.asyncio
+async def test_qwen_structured_calls_do_not_change_other_models():
+    client = LLMClient(_settings().model_copy(update={"model_small": "qwen4-test"}))
+    response = SimpleNamespace(
+        usage=None, choices=[SimpleNamespace(message=SimpleNamespace(content="{}"))]
+    )
+    create = AsyncMock(return_value=response)
+    client._chat_client = lambda **kwargs: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    await client.chat_small("schema", json_mode=True)
+    assert create.await_args.kwargs["response_format"] == {"type": "json_object"}
+    assert not create.await_args.kwargs["extra_body"]["chat_template_kwargs"]["enable_thinking"]
+    await client.chat_small("text")
+    assert "response_format" not in create.await_args.kwargs
+    await client.chat_large("schema", json_mode=True)
+    assert "extra_body" not in create.await_args.kwargs
+    assert "response_format" not in create.await_args.kwargs

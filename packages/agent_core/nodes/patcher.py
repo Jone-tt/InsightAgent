@@ -8,8 +8,18 @@ from packages.agent_core.runtime import NodeServices
 
 def make_patcher_node(services: NodeServices):
     async def patcher_node(state: dict[str, Any]) -> dict[str, Any]:
+        ledger = [
+            {key: metric.get(key) for key in ("id", "metric", "period", "value", "unit")}
+            for metric in state.get("calc_results_json", [])
+            if metric.get("value") is not None
+        ][:20]
         prompt = f"""Patch only the mismatched sentences in the draft report.
-Each numeric claim must keep exactly one correct [M_id] anchor; remove extra adjacent anchors.
+The metric ledger below is the only source of [M1], [M2], etc. Match by metric AND unit.
+An amount cannot justify a percentage, a change or a different period. If no ledger entry
+supports the disputed statistic, remove that claim. Never replace a percentage with a
+currency value or strip just its anchor. Keep the main result and valid page citations.
+Ledger:
+{json.dumps(ledger, ensure_ascii=False)}
 Do not rerun analysis, add new facts, or rewrite unaffected paragraphs.
 Return the full corrected report text only.
 

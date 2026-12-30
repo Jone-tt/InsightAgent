@@ -72,6 +72,7 @@ POSITIVE_WORDS = (
 )
 CHANGE_WORDS = NEGATIVE_WORDS + POSITIVE_WORDS + ("暴增", "激增")
 WHITELIST_PATTERNS = (
+    re.compile(r"(?m)^\s*\d+[.)、](?=\s)"),
     re.compile(r"(?:19|20)\d{2}\s*年"),
     re.compile(r"\b20\d{2}\s*Q[1-4]\b", re.IGNORECASE),
     re.compile(r"\b20\d{2}\s*年\s*Q?[1-4]\b", re.IGNORECASE),
@@ -272,6 +273,8 @@ class NumericVerifier:
         self,
         metrics_ledger: Sequence[MetricRecord | Mapping[str, Any]] | Mapping[str, MetricRecord],
         doc_evidences: Sequence[str | Mapping[str, Any]] | Mapping[str, Any] | None = None,
+        *,
+        artifacts: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         if isinstance(metrics_ledger, Mapping):
             records = [
@@ -288,6 +291,18 @@ class NumericVerifier:
             if record.id in self.metrics:
                 raise ValueError(f"duplicate metric id: {record.id}")
             self.metrics[record.id] = record
+        # Model numbers inside actual product names (Mountain-200, etc.) are labels.
+        self.entity_labels = {
+            record.entity for record in self.metrics.values()
+            if re.search(r"[A-Za-z]-\d", record.entity)
+        }
+        for artifact in artifacts:
+            for row in artifact.get("preview") or []:
+                for key, value in row.items():
+                    if key.lower() not in {"productnumber", "product_number", "产品编号", "sku"}:
+                        continue
+                    if isinstance(value, str) and re.fullmatch(r"[A-Za-z]+-[A-Za-z0-9-]+", value):
+                        self.entity_labels.add(value)
         self.doc_records: list[dict[str, Any]] = []
         evidence_texts: list[str] = []
         if isinstance(doc_evidences, Mapping):
@@ -525,6 +540,11 @@ class NumericVerifier:
             + [tag.span() for tag in anchor_tags]
             + [tag.span() for tag in malformed_anchor_tags]
             + _whitelist_spans(draft)
+            + [
+                match.span()
+                for label in self.entity_labels
+                for match in re.finditer(re.escape(label), draft)
+            ]
         )
         masked = _mask(draft, mask_spans)
         mismatches.extend(self._audit_bare_numbers(draft, masked))

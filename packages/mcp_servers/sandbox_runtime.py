@@ -39,10 +39,11 @@ def record_metric(metric_id, entity, metric, period, value, unit, source_artifac
 
 
 def save_chart(fig, name):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", name):
+    normalized = name[:-4] if name.lower().endswith(".png") else name
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", normalized):
         raise ValueError("chart name may contain only letters, digits, underscore and hyphen")
-    output = Path(f"/work/output/chart_{name}.png")
-    fig.savefig(output, dpi=120, bbox_inches="tight")
+    output = Path(f"/work/output/chart_{normalized}.png")
+    fig.savefig(output, dpi=150, bbox_inches="tight")
     plt.close(fig)
     return str(output)
 

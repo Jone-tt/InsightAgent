@@ -244,6 +244,7 @@ class AgentState(TypedDict, total=False):
 
 
 class WorkerInput(TypedDict, total=False):
+    selected_terms: dict[str, str]
     task: dict[str, Any]
     thread_id: str
     user_query: str
